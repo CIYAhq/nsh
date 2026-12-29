@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-pty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "libc",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-transfer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "h2",

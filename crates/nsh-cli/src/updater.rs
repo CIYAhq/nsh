@@ -26,7 +26,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 use crate::auto_connect::{
     build_ssh_base_args, default_known_hosts_path, locate_local_nshd, normalize_arch, normalize_os,
@@ -71,6 +71,11 @@ pub fn default_source_dir_path() -> PathBuf {
 /// Default path for the persistent managed-servers registry (`~/.nsh/servers`).
 pub fn default_servers_path() -> PathBuf {
     default_nsh_state_dir().join("servers")
+}
+
+/// Default local release cache directory (`~/.nsh/release-cache`).
+pub fn default_release_cache_dir() -> PathBuf {
+    default_nsh_state_dir().join("release-cache")
 }
 
 /// Load the saved NSH source checkout path from `~/.nsh/source_dir`.
@@ -921,6 +926,270 @@ async fn restart_local_nshd_if_active() -> bool {
 }
 
 // ============================================================================
+// 4b. Cross-Platform Binary Resolver (`resolve_binaries_for_platform`)
+// ============================================================================
+
+/// Platform-matched `nshd` (and optional `nsh`) binaries with verified BLAKE3 and SHA-256 digests.
+#[derive(Debug, Clone)]
+pub struct ResolvedPlatformBinaries {
+    pub os: String,
+    pub arch: String,
+    pub nshd_bytes: Vec<u8>,
+    pub nshd_blake3: String,
+    pub nshd_sha256: String,
+    pub nsh_bytes: Option<Vec<u8>>,
+    pub nsh_blake3: Option<String>,
+    pub nsh_sha256: Option<String>,
+    pub source_description: String,
+}
+
+fn is_safe_platform_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Resolve verified `nshd` (and optional `nsh`) binaries matching `(target_os, target_arch)`:
+/// - If `explicit_local_nshd` is `Some(path)`, loads it directly (plus sibling `nsh` if present),
+///   warning if `(target_os, target_arch) != (local_os, local_arch)`.
+/// - Else if `(target_os, target_arch) == (local_os, local_arch)` and `release_base_url` is `None`,
+///   loads the local `nshd` (+ sibling `nsh`) directly with zero network access.
+/// - Else (cross-platform deployment or explicit `release_base_url`), fetches `BLAKE3SUMS` from
+///   `release_base_url` -> `NSH_UPDATE_URL` -> [`DEFAULT_RELEASE_URL`], reuses matching binaries
+///   from `~/.nsh/release-cache/{os}-{arch}/`, or downloads, strictly verifies BLAKE3 (fail closed),
+///   and atomically caches them.
+pub async fn resolve_binaries_for_platform(
+    target_os: &str,
+    target_arch: &str,
+    explicit_local_nshd: Option<&Path>,
+    release_base_url: Option<&str>,
+) -> Result<ResolvedPlatformBinaries> {
+    resolve_binaries_for_platform_with_options(
+        target_os,
+        target_arch,
+        explicit_local_nshd,
+        None,
+        release_base_url,
+        &default_release_cache_dir(),
+    )
+    .await
+}
+
+/// Configurable core of [`resolve_binaries_for_platform`] accepting an optional preferred local
+/// binary directory (e.g., from a fresh `nsh update` build) and explicit release cache root.
+pub async fn resolve_binaries_for_platform_with_options(
+    target_os: &str,
+    target_arch: &str,
+    explicit_local_nshd: Option<&Path>,
+    preferred_local_dir: Option<&Path>,
+    release_base_url: Option<&str>,
+    cache_root: &Path,
+) -> Result<ResolvedPlatformBinaries> {
+    let os = normalize_os(target_os);
+    let arch = normalize_arch(target_arch);
+    if !is_safe_platform_token(&os) || !is_safe_platform_token(&arch) {
+        bail!("invalid target platform '{target_os}/{target_arch}'");
+    }
+
+    let local_os = normalize_os(std::env::consts::OS);
+    let local_arch = normalize_arch(std::env::consts::ARCH);
+    let effective_explicit_url = release_base_url.map(str::trim).filter(|s| !s.is_empty());
+
+    // 1. Explicit `--binary /path/to/nshd` override.
+    if let Some(path) = explicit_local_nshd {
+        if !path.is_file() {
+            bail!("specified --binary '{}' does not exist", path.display());
+        }
+        if os != local_os || arch != local_arch {
+            eprintln!(
+                "nsh: warning: --binary '{}' overrides platform check (local {local_os}/{local_arch}, target {os}/{arch})",
+                path.display()
+            );
+        }
+        return load_resolved_from_local_paths(
+            &os,
+            &arch,
+            path,
+            path.parent()
+                .map(|d| d.join("nsh"))
+                .filter(|p| p.is_file())
+                .as_deref(),
+            format!("local --binary {} ({os}/{arch})", path.display()),
+        );
+    }
+
+    // 2. Same platform and no explicit release URL -> fast local load, zero internet needed.
+    if os == local_os && arch == local_arch && effective_explicit_url.is_none() {
+        let nshd_path = preferred_local_dir
+            .map(|d| d.join("nshd"))
+            .filter(|p| p.is_file())
+            .or_else(locate_local_nshd)
+            .ok_or_else(|| {
+                anyhow!(
+                    "could not locate local nshd binary for {os}/{arch}; \
+                     run ./install.sh, pass --binary /path/to/nshd, or pass --from-url <URL>"
+                )
+            })?;
+
+        let nsh_path = preferred_local_dir
+            .map(|d| d.join("nsh"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                nshd_path
+                    .parent()
+                    .map(|d| d.join("nsh"))
+                    .filter(|p| p.is_file())
+            });
+
+        let desc = format!("local {} ({os}/{arch})", nshd_path.display());
+        return load_resolved_from_local_paths(&os, &arch, &nshd_path, nsh_path.as_deref(), desc);
+    }
+
+    // 3. Cross-platform deployment OR explicit release URL.
+    let base_url = effective_explicit_url
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("NSH_UPDATE_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_RELEASE_URL.to_owned());
+    let trimmed = base_url.trim_end_matches('/');
+
+    let sums_url = format!("{trimmed}/BLAKE3SUMS");
+    let sums_bytes = curl_fetch_bytes(&sums_url)
+        .await
+        .with_context(|| format!("fetch BLAKE3SUMS from {sums_url}"))?;
+    let sums_str = String::from_utf8(sums_bytes).context("BLAKE3SUMS is not valid UTF-8")?;
+    let sums = parse_blake3sums(&sums_str);
+
+    let nshd_artifact = format!("nshd-{os}-{arch}");
+    let nsh_artifact = format!("nsh-{os}-{arch}");
+
+    let expected_nshd_b3 = sums.get(&nshd_artifact).ok_or_else(|| {
+        anyhow!(
+            "BLAKE3SUMS at {sums_url} does not contain an entry for '{nshd_artifact}' \
+             (platform {os}/{arch} unsupported or unverified)"
+        )
+    })?;
+
+    let platform_cache_dir = cache_root.join(format!("{os}-{arch}"));
+    let (nshd_bytes, nshd_blake3, nshd_from_cache) = fetch_or_load_cached_artifact(
+        trimmed,
+        &sums_str,
+        &nshd_artifact,
+        expected_nshd_b3,
+        &platform_cache_dir.join("nshd"),
+    )
+    .await?;
+    let nshd_sha256 = sha256_hex(&nshd_bytes);
+
+    let (nsh_bytes, nsh_blake3, nsh_sha256, nsh_from_cache) =
+        if let Some(expected_nsh_b3) = sums.get(&nsh_artifact) {
+            let (bytes, b3, cached) = fetch_or_load_cached_artifact(
+                trimmed,
+                &sums_str,
+                &nsh_artifact,
+                expected_nsh_b3,
+                &platform_cache_dir.join("nsh"),
+            )
+            .await?;
+            let s256 = sha256_hex(&bytes);
+            (Some(bytes), Some(b3), Some(s256), cached)
+        } else {
+            (None, None, None, true)
+        };
+
+    let source_description = if nshd_from_cache && nsh_from_cache {
+        format!("release cache {trimmed} ({os}/{arch})")
+    } else {
+        format!("release URL {trimmed} ({os}/{arch})")
+    };
+
+    Ok(ResolvedPlatformBinaries {
+        os,
+        arch,
+        nshd_bytes,
+        nshd_blake3,
+        nshd_sha256,
+        nsh_bytes,
+        nsh_blake3,
+        nsh_sha256,
+        source_description,
+    })
+}
+
+fn load_resolved_from_local_paths(
+    os: &str,
+    arch: &str,
+    nshd_path: &Path,
+    nsh_path: Option<&Path>,
+    source_description: String,
+) -> Result<ResolvedPlatformBinaries> {
+    let nshd_bytes = fs::read(nshd_path)
+        .with_context(|| format!("read local nshd binary {}", nshd_path.display()))?;
+    let nshd_blake3 = blake3_hex(&nshd_bytes);
+    let nshd_sha256 = sha256_hex(&nshd_bytes);
+
+    let (nsh_bytes, nsh_blake3, nsh_sha256) = match nsh_path {
+        Some(path) => {
+            let bytes = fs::read(path)
+                .with_context(|| format!("read local nsh binary {}", path.display()))?;
+            let b3 = blake3_hex(&bytes);
+            let s256 = sha256_hex(&bytes);
+            (Some(bytes), Some(b3), Some(s256))
+        }
+        None => (None, None, None),
+    };
+
+    Ok(ResolvedPlatformBinaries {
+        os: os.to_owned(),
+        arch: arch.to_owned(),
+        nshd_bytes,
+        nshd_blake3,
+        nshd_sha256,
+        nsh_bytes,
+        nsh_blake3,
+        nsh_sha256,
+        source_description,
+    })
+}
+
+async fn fetch_or_load_cached_artifact(
+    base_url_trimmed: &str,
+    sums_str: &str,
+    artifact_name: &str,
+    expected_blake3: &str,
+    cache_path: &Path,
+) -> Result<(Vec<u8>, String, bool)> {
+    if cache_path.is_file()
+        && let Ok(cached_bytes) = fs::read(cache_path)
+        && blake3_hex(&cached_bytes) == expected_blake3
+    {
+        return Ok((cached_bytes, expected_blake3.to_owned(), true));
+    }
+
+    let url = format!("{base_url_trimmed}/{artifact_name}");
+    let bytes = curl_fetch_bytes(&url)
+        .await
+        .with_context(|| format!("fetch {artifact_name} from {url}"))?;
+
+    // Fail closed on missing entry or BLAKE3 mismatch before caching or using bytes.
+    let verified_b3 = verify_blake3_against_sums(sums_str, artifact_name, &bytes)?;
+
+    atomic_install_binary(&bytes, cache_path).with_context(|| {
+        format!(
+            "cache verified {artifact_name} at {}",
+            cache_path.display()
+        )
+    })?;
+
+    Ok((bytes, verified_b3, false))
+}
+
+// ============================================================================
 // 5. Remote Server & Parallel Fleet Rollout (`update_remote_server`, `update_fleet`)
 // ============================================================================
 
@@ -937,6 +1206,8 @@ pub struct RemoteUpdateOpts {
     pub concurrency: usize,
     /// Optional directory containing freshly installed local `nshd` / `nsh` binaries.
     pub binary_dir: Option<PathBuf>,
+    /// Optional base URL serving release binaries + `BLAKE3SUMS` (overrides `NSH_UPDATE_URL`).
+    pub from_url: Option<String>,
 }
 
 impl Default for RemoteUpdateOpts {
@@ -947,6 +1218,7 @@ impl Default for RemoteUpdateOpts {
             dry_run: false,
             concurrency: DEFAULT_FLEET_CONCURRENCY,
             binary_dir: None,
+            from_url: None,
         }
     }
 }
@@ -1183,22 +1455,63 @@ impl RemoteHostReport {
     }
 }
 
-/// Update a single remote server using freshly located local binaries.
+type PlatformCacheKey = (String, String);
+type SharedPlatformCache = Arc<
+    Mutex<HashMap<PlatformCacheKey, Arc<OnceCell<Arc<ResolvedPlatformBinaries>>>>>,
+>;
+
+async fn get_or_resolve_platform_binaries(
+    cache: &SharedPlatformCache,
+    os: &str,
+    arch: &str,
+    opts: &RemoteUpdateOpts,
+    cache_root: &Path,
+) -> Result<Arc<ResolvedPlatformBinaries>> {
+    let key = (normalize_os(os), normalize_arch(arch));
+    let cell = {
+        let mut map = cache.lock().await;
+        Arc::clone(
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new())),
+        )
+    };
+    let resolved = cell
+        .get_or_try_init(|| async {
+            let bins = resolve_binaries_for_platform_with_options(
+                &key.0,
+                &key.1,
+                None,
+                opts.binary_dir.as_deref(),
+                opts.from_url.as_deref(),
+                cache_root,
+            )
+            .await?;
+            Ok::<Arc<ResolvedPlatformBinaries>, anyhow::Error>(Arc::new(bins))
+        })
+        .await?;
+    Ok(Arc::clone(resolved))
+}
+
+/// Update a single remote server, probing its remote `(os, arch)` first and resolving matching
+/// platform binaries (local for same-platform, or verified release cache/download for cross-platform).
 pub async fn update_remote_server(
     host: &str,
     opts: &RemoteUpdateOpts,
 ) -> Result<RemoteHostReport> {
-    let bundle = Arc::new(LocalBinaryBundle::load(opts.binary_dir.as_deref())?);
+    let platform_cache: SharedPlatformCache = Arc::new(Mutex::new(HashMap::new()));
     let target = ManagedServer {
         host: host.to_owned(),
         system: opts.system,
         ssh_config: opts.ssh_config.clone(),
         last_updated_unix: None,
     };
-    Ok(update_remote_target_with_bundle(&target, &bundle, opts).await)
+    Ok(update_remote_target_with_cache(&target, &platform_cache, opts).await)
 }
 
 /// Roll out updates across a fleet of servers in parallel (bounded by `opts.concurrency`, default 4).
+///
+/// Shares a per-platform `(os, arch)` in-memory cache across hosts so updating e.g. 20 Linux
+/// servers from a Mac downloads `linux-x86_64` ONCE.
 pub async fn update_fleet(
     targets: &[ManagedServer],
     opts: &RemoteUpdateOpts,
@@ -1207,21 +1520,21 @@ pub async fn update_fleet(
         return Ok(Vec::new());
     }
 
-    let bundle = Arc::new(LocalBinaryBundle::load(opts.binary_dir.as_deref())?);
+    let platform_cache: SharedPlatformCache = Arc::new(Mutex::new(HashMap::new()));
     let concurrency = opts.concurrency.max(1);
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
     let mut handles = Vec::with_capacity(targets.len());
     for target in targets {
         let sem = Arc::clone(&semaphore);
-        let bundle = Arc::clone(&bundle);
+        let cache = Arc::clone(&platform_cache);
         let target_owned = target.clone();
         let opts_owned = opts.clone();
 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
             let report =
-                update_remote_target_with_bundle(&target_owned, &bundle, &opts_owned).await;
+                update_remote_target_with_cache(&target_owned, &cache, &opts_owned).await;
             println!("{}", report.format_line());
             report
         }));
@@ -1241,12 +1554,12 @@ pub async fn update_fleet(
     Ok(reports)
 }
 
-async fn update_remote_target_with_bundle(
+async fn update_remote_target_with_cache(
     target: &ManagedServer,
-    bundle: &LocalBinaryBundle,
+    platform_cache: &SharedPlatformCache,
     opts: &RemoteUpdateOpts,
 ) -> RemoteHostReport {
-    match update_remote_target_inner(target, bundle, opts).await {
+    match update_remote_target_inner(target, platform_cache, opts).await {
         Ok(outcome) => RemoteHostReport {
             host: target.host.clone(),
             outcome: Ok(outcome),
@@ -1260,7 +1573,7 @@ async fn update_remote_target_with_bundle(
 
 async fn update_remote_target_inner(
     target: &ManagedServer,
-    bundle: &LocalBinaryBundle,
+    platform_cache: &SharedPlatformCache,
     opts: &RemoteUpdateOpts,
 ) -> Result<RemoteHostOutcome> {
     let effective_ssh_config = opts
@@ -1281,7 +1594,7 @@ async fn update_remote_target_inner(
         "$HOME/.local/bin"
     };
 
-    // Step 1: Single fast SSH hash probe (~200 ms, 0 uploaded bytes).
+    // Step 1: Single fast SSH platform + SHA-256 hash probe (~200 ms, 0 uploaded bytes).
     let probe_cmd = build_remote_hash_probe_cmd(dest_dir);
     let probe_out = Command::new("ssh")
         .args(&base_args)
@@ -1302,15 +1615,33 @@ async fn update_remote_target_inner(
     }
 
     let probe = parse_remote_hash_probe(&String::from_utf8_lossy(&probe_out.stdout))?;
+
+    // Step 2: Resolve platform-matched binaries for this host's (os, arch), sharing the
+    // per-platform cache across concurrent hosts in `update_fleet`.
+    let resolved = get_or_resolve_platform_binaries(
+        platform_cache,
+        &probe.os,
+        &probe.arch,
+        opts,
+        &default_release_cache_dir(),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "resolve binaries for remote platform {}/{}",
+            probe.os, probe.arch
+        )
+    })?;
+
     let decision = evaluate_remote_check(
         &probe,
-        &bundle.os,
-        &bundle.arch,
-        &bundle.nshd.sha256_hex,
-        bundle.nsh.as_ref().map(|b| b.sha256_hex.as_str()),
+        &resolved.os,
+        &resolved.arch,
+        &resolved.nshd_sha256,
+        resolved.nsh_sha256.as_deref(),
     )?;
 
-    let new_short = short_hash(&bundle.nshd.blake3_hex).to_owned();
+    let new_short = short_hash(&resolved.nshd_blake3).to_owned();
     let old_short = probe
         .nshd_sha256
         .as_deref()
@@ -1336,12 +1667,13 @@ async fn update_remote_target_inner(
         });
     }
 
-    // Step 2: Upload outdated binaries with exact byte-length + SHA-256 verification before atomic swap.
+    // Step 3: Upload outdated binaries with exact byte-length + SHA-256 verification before atomic swap.
     if upload_nshd {
         upload_sha256_verified_binary_over_ssh(
             &base_args,
             &spec.host,
-            &bundle.nshd,
+            &resolved.nshd_bytes,
+            &resolved.nshd_sha256,
             dest_dir,
             "nshd",
             use_system,
@@ -1350,11 +1682,15 @@ async fn update_remote_target_inner(
         .context("upload verified nshd binary")?;
     }
 
-    if upload_nsh && let Some(ref nsh_payload) = bundle.nsh {
+    if upload_nsh
+        && let (Some(nsh_bytes), Some(nsh_sha256)) =
+            (resolved.nsh_bytes.as_deref(), resolved.nsh_sha256.as_deref())
+    {
         upload_sha256_verified_binary_over_ssh(
             &base_args,
             &spec.host,
-            nsh_payload,
+            nsh_bytes,
+            nsh_sha256,
             dest_dir,
             "nsh",
             use_system,
@@ -1363,14 +1699,14 @@ async fn update_remote_target_inner(
         .context("upload verified nsh binary")?;
     }
 
-    // Step 3: Restart remote systemd --user nshd.service if active (KillMode=process).
+    // Step 4: Restart remote systemd --user nshd.service if active (KillMode=process).
     let service_restarted = if upload_nshd {
         restart_remote_nshd_if_active(&base_args, &spec.host).await
     } else {
         false
     };
 
-    // Step 4: Persist/refresh server record in ~/.nsh/servers.
+    // Step 5: Persist/refresh server record in ~/.nsh/servers.
     let _ = record_managed_server(&ManagedServer::new(
         target.host.clone(),
         use_system,
@@ -1401,16 +1737,18 @@ fn build_remote_hash_probe_cmd(dest_dir: &str) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_sha256_verified_binary_over_ssh(
     base_args: &[String],
     host: &str,
-    payload: &BinaryPayload,
+    bytes: &[u8],
+    expected_sha256_hex: &str,
     dest_dir: &str,
     binary_name: &str,
     use_sudo: bool,
 ) -> Result<()> {
-    let expected_size = payload.bytes.len() as u64;
-    let expected_sha256 = payload.sha256_hex.to_ascii_lowercase();
+    let expected_size = bytes.len() as u64;
+    let expected_sha256 = expected_sha256_hex.to_ascii_lowercase();
 
     let install_cmd = if use_sudo {
         format!(
@@ -1419,14 +1757,14 @@ async fn upload_sha256_verified_binary_over_ssh(
             TMP=\"/tmp/.{binary_name}.nsh-update.$$\"; \
             trap \"rm -f \\\"$TMP\\\"\" EXIT INT TERM; \
             head -c {expected_size} > \"$TMP\"; \
-            ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \"); \
+            ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \\t\\r\\n\"); \
             if [ \"$ACTUAL_SZ\" != \"{expected_size}\" ]; then exit 21; fi; \
             if command -v sha256sum >/dev/null 2>&1; then \
-                ACTUAL_SHA=$(sha256sum \"$TMP\" | awk \"{{print \\$1}}\"); \
+                ACTUAL_SHA=$(sha256sum \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
             elif command -v shasum >/dev/null 2>&1; then \
-                ACTUAL_SHA=$(shasum -a 256 \"$TMP\" | awk \"{{print \\$1}}\"); \
+                ACTUAL_SHA=$(shasum -a 256 \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
             elif command -v openssl >/dev/null 2>&1; then \
-                ACTUAL_SHA=$(openssl dgst -sha256 \"$TMP\" | awk \"{{print \\$NF}}\"); \
+                ACTUAL_SHA=$(openssl dgst -sha256 \"$TMP\" | awk \"{{print \\$NF}}\" | tr \"A-Z\" \"a-z\"); \
             else \
                 exit 23; \
             fi; \
@@ -1447,14 +1785,14 @@ async fn upload_sha256_verified_binary_over_ssh(
             TMP=\"{dest_dir}/.{binary_name}.nsh-update.$$\"; \
             trap \"rm -f \\\"$TMP\\\"\" EXIT INT TERM; \
             head -c {expected_size} > \"$TMP\"; \
-            ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \"); \
+            ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \\t\\r\\n\"); \
             if [ \"$ACTUAL_SZ\" != \"{expected_size}\" ]; then exit 21; fi; \
             if command -v sha256sum >/dev/null 2>&1; then \
-                ACTUAL_SHA=$(sha256sum \"$TMP\" | awk \"{{print \\$1}}\"); \
+                ACTUAL_SHA=$(sha256sum \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
             elif command -v shasum >/dev/null 2>&1; then \
-                ACTUAL_SHA=$(shasum -a 256 \"$TMP\" | awk \"{{print \\$1}}\"); \
+                ACTUAL_SHA=$(shasum -a 256 \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
             elif command -v openssl >/dev/null 2>&1; then \
-                ACTUAL_SHA=$(openssl dgst -sha256 \"$TMP\" | awk \"{{print \\$NF}}\"); \
+                ACTUAL_SHA=$(openssl dgst -sha256 \"$TMP\" | awk \"{{print \\$NF}}\" | tr \"A-Z\" \"a-z\"); \
             else \
                 exit 23; \
             fi; \
@@ -1479,7 +1817,7 @@ async fn upload_sha256_verified_binary_over_ssh(
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(&payload.bytes)
+            .write_all(bytes)
             .await
             .with_context(|| format!("stream {binary_name} bytes over ssh"))?;
         let _ = stdin.shutdown().await;
@@ -1851,5 +2189,207 @@ staging.example.com nsh-fp:55555555555555555555555555555555
         )
         .expect_err("arch mismatch must error");
         assert!(format!("{err:#}").contains("differs from local"));
+    }
+
+    #[tokio::test]
+    async fn resolve_binaries_cross_platform_file_url_caches_and_rejects_tampered() {
+        let dir = temp_dir("cross-platform-resolve");
+        let release_dir = dir.join("release");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&release_dir).unwrap();
+
+        // Always choose a target (os, arch) guaranteed to differ from the local build host.
+        let (target_os, target_arch) = if normalize_os(std::env::consts::OS) == "linux" {
+            ("macos", "aarch64")
+        } else {
+            ("linux", "x86_64")
+        };
+
+        let nshd_payload = b"\xcf\xfa\xed\xfefake-cross-platform-nshd-binary-v1";
+        let nsh_payload = b"\xcf\xfa\xed\xfefake-cross-platform-nsh-binary-v1";
+        let nshd_b3 = blake3_hex(nshd_payload);
+        let nshd_s256 = sha256_hex(nshd_payload);
+        let nsh_b3 = blake3_hex(nsh_payload);
+        let nsh_s256 = sha256_hex(nsh_payload);
+
+        let nshd_artifact = format!("nshd-{target_os}-{target_arch}");
+        let nsh_artifact = format!("nsh-{target_os}-{target_arch}");
+
+        fs::write(release_dir.join(&nshd_artifact), nshd_payload).unwrap();
+        fs::write(release_dir.join(&nsh_artifact), nsh_payload).unwrap();
+        fs::write(
+            release_dir.join("BLAKE3SUMS"),
+            format!("{nshd_b3}  {nshd_artifact}\n{nsh_b3}  {nsh_artifact}\n"),
+        )
+        .unwrap();
+
+        let file_url = format!("file://{}", release_dir.display());
+
+        // 1. First cross-platform resolution downloads, verifies BLAKE3, and caches atomically.
+        let resolved1 = resolve_binaries_for_platform_with_options(
+            target_os,
+            target_arch,
+            None,
+            None,
+            Some(&file_url),
+            &cache_dir,
+        )
+        .await
+        .expect("valid cross-platform file:// release must succeed");
+
+        assert_eq!(resolved1.os, target_os);
+        assert_eq!(resolved1.arch, target_arch);
+        assert_eq!(resolved1.nshd_bytes, nshd_payload);
+        assert_eq!(resolved1.nshd_blake3, nshd_b3);
+        assert_eq!(resolved1.nshd_sha256, nshd_s256);
+        assert_eq!(resolved1.nsh_bytes.as_deref(), Some(nsh_payload.as_slice()));
+        assert_eq!(resolved1.nsh_blake3.as_deref(), Some(nsh_b3.as_str()));
+        assert_eq!(resolved1.nsh_sha256.as_deref(), Some(nsh_s256.as_str()));
+        assert!(resolved1.source_description.contains("release URL"));
+
+        let cached_nshd = cache_dir.join(format!("{target_os}-{target_arch}")).join("nshd");
+        let cached_nsh = cache_dir.join(format!("{target_os}-{target_arch}")).join("nsh");
+        assert_eq!(fs::read(&cached_nshd).unwrap(), nshd_payload);
+        assert_eq!(fs::read(&cached_nsh).unwrap(), nsh_payload);
+
+        // 2. Remove downloadable binaries from release dir (keep BLAKE3SUMS only):
+        //    second call MUST reuse the verified local cache with 0 download!
+        fs::remove_file(release_dir.join(&nshd_artifact)).unwrap();
+        fs::remove_file(release_dir.join(&nsh_artifact)).unwrap();
+
+        let resolved2 = resolve_binaries_for_platform_with_options(
+            target_os,
+            target_arch,
+            None,
+            None,
+            Some(&file_url),
+            &cache_dir,
+        )
+        .await
+        .expect("cached cross-platform release must succeed without re-downloading");
+        assert_eq!(resolved2.nshd_bytes, nshd_payload);
+        assert_eq!(resolved2.nshd_sha256, nshd_s256);
+        assert!(resolved2.source_description.contains("release cache"));
+
+        // 3. Tampered binary against BLAKE3SUMS -> MUST fail closed and NOT cache!
+        let tampered_cache = dir.join("cache-tampered");
+        let mut tampered_bytes = nshd_payload.to_vec();
+        tampered_bytes[0] ^= 0xFF;
+        fs::write(release_dir.join(&nshd_artifact), &tampered_bytes).unwrap();
+        fs::write(release_dir.join(&nsh_artifact), nsh_payload).unwrap();
+
+        let err = resolve_binaries_for_platform_with_options(
+            target_os,
+            target_arch,
+            None,
+            None,
+            Some(&file_url),
+            &tampered_cache,
+        )
+        .await
+        .expect_err("tampered binary must fail closed");
+        assert!(
+            format!("{err:#}").contains("checksum mismatch"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !tampered_cache
+                .join(format!("{target_os}-{target_arch}"))
+                .join("nshd")
+                .exists(),
+            "tampered binary must never be cached"
+        );
+
+        // 4. Missing target platform entry in BLAKE3SUMS -> MUST fail closed!
+        let missing_err = resolve_binaries_for_platform_with_options(
+            "freebsd",
+            "x86_64",
+            None,
+            None,
+            Some(&file_url),
+            &tampered_cache,
+        )
+        .await
+        .expect_err("missing platform entry must fail closed");
+        assert!(
+            format!("{missing_err:#}").contains("does not contain an entry"),
+            "unexpected error: {missing_err:#}"
+        );
+
+        // 5. Explicit `--binary` override works across platforms and hashes both nshd + sibling nsh.
+        let explicit_dir = dir.join("explicit");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        let explicit_nshd = explicit_dir.join("nshd");
+        let explicit_nsh = explicit_dir.join("nsh");
+        fs::write(&explicit_nshd, nshd_payload).unwrap();
+        fs::write(&explicit_nsh, nsh_payload).unwrap();
+
+        let resolved_explicit = resolve_binaries_for_platform(
+            target_os,
+            target_arch,
+            Some(&explicit_nshd),
+            None,
+        )
+        .await
+        .expect("explicit --binary override must succeed");
+        assert_eq!(resolved_explicit.nshd_sha256, nshd_s256);
+        assert_eq!(resolved_explicit.nsh_sha256.as_deref(), Some(nsh_s256.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_platform_cache_deduplicates_concurrent_resolution() {
+        let dir = temp_dir("fleet-platform-cache");
+        let release_dir = dir.join("release");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&release_dir).unwrap();
+
+        let (target_os, target_arch) = if normalize_os(std::env::consts::OS) == "linux" {
+            ("macos", "aarch64")
+        } else {
+            ("linux", "x86_64")
+        };
+
+        let nshd_payload = b"fleet-shared-cross-platform-nshd";
+        let nshd_b3 = blake3_hex(nshd_payload);
+        let nshd_artifact = format!("nshd-{target_os}-{target_arch}");
+        fs::write(release_dir.join(&nshd_artifact), nshd_payload).unwrap();
+        fs::write(
+            release_dir.join("BLAKE3SUMS"),
+            format!("{nshd_b3}  {nshd_artifact}\n"),
+        )
+        .unwrap();
+
+        let opts = RemoteUpdateOpts {
+            from_url: Some(format!("file://{}", release_dir.display())),
+            ..Default::default()
+        };
+        let shared_cache: SharedPlatformCache = Arc::new(Mutex::new(HashMap::new()));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&shared_cache);
+            let o = opts.clone();
+            let cd = cache_dir.clone();
+            handles.push(tokio::spawn(async move {
+                get_or_resolve_platform_binaries(&c, target_os, target_arch, &o, &cd)
+                    .await
+                    .unwrap()
+            }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+        for r in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0], r),
+                "concurrent fleet tasks for same platform must share one resolved Arc"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

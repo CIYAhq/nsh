@@ -10,11 +10,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/CIYAhq/nsh"
-homepage = "https://github.com/CIYAhq/nsh"
 
 [workspace.dependencies]
 nsh-proto = { path = "crates/nsh-proto" }

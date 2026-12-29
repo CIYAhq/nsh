@@ -42,13 +42,7 @@ pub const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
 pub fn configure_tcp_low_latency(stream: &TcpStream) -> io::Result<()> {
     let sock = SockRef::from(stream);
     sock.set_tcp_nodelay(true)?;
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd"
-    ))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Err(err) = sock.set_tcp_notsent_lowat(DEFAULT_TCP_NOTSENT_LOWAT) {
             tracing::debug!("TCP_NOTSENT_LOWAT unsupported on this socket: {err}");
@@ -57,14 +51,8 @@ pub fn configure_tcp_low_latency(stream: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads the current `TCP_NOTSENT_LOWAT` value on supported Unix kernels (for diagnostics/tests).
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd"
-))]
+/// Reads the current `TCP_NOTSENT_LOWAT` value on supported kernels (for diagnostics/tests).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn tcp_notsent_lowat(stream: &TcpStream) -> io::Result<u32> {
     SockRef::from(stream).tcp_notsent_lowat()
 }

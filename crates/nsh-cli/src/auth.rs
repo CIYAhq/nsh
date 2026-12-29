@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -74,10 +74,12 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
-/// Parses all valid `ssh-ed25519` public keys from OpenSSH `authorized_keys` text.
+/// Parses all valid unrestricted `ssh-ed25519` public keys from OpenSSH `authorized_keys` text.
 ///
 /// Ignores blank lines, `#` comments, non-`ssh-ed25519` key types, and malformed entries.
-/// Supports optional OpenSSH key options prefixes (including quoted values containing spaces).
+/// Fails closed on any OpenSSH key options prefix (such as `command=`, `restrict`, `from=`,
+/// `expiry-time=`, `no-pty`, or `cert-authority`): only lines whose first non-whitespace token
+/// is literally `"ssh-ed25519"` are accepted.
 pub fn parse_openssh_ed25519_pubkeys(content: &str) -> Vec<[u8; 32]> {
     let mut keys = Vec::new();
     for line in content.lines() {
@@ -327,59 +329,118 @@ pub fn build_auth_hook(
     }))
 }
 
+/// Builds an optional [`SessionAuthHook`] for [`nsh_transport::AgileServer::bind_with_auth`]
+/// that reloads `authorized_keys_path` from disk on **every** `SessionInit` login attempt.
+///
+/// - Returns `None` if neither `token` nor `authorized_keys_path` is configured.
+/// - Otherwise accepts a `SessionInit` if EITHER the constant-time bearer `token` matches OR
+///   a valid `keyauth` Ed25519 signature verifies against the freshly parsed `authorized_keys_path`.
+/// - Fails closed if `authorized_keys_path` cannot be read, was deleted, or contains 0 valid
+///   unrestricted `ssh-ed25519` keys (unless a configured `token` matched).
+pub fn build_auth_hook_live(
+    token: Option<String>,
+    authorized_keys_path: Option<PathBuf>,
+    server_fp: String,
+) -> Option<SessionAuthHook> {
+    if token.is_none() && authorized_keys_path.is_none() {
+        return None;
+    }
+
+    Some(Arc::new(move |session_id: &[u8; 16], raw_term: &str| {
+        let (_, auth_opt) = split_term_and_auth(raw_term);
+        if let Some(auth_raw) = auth_opt {
+            let trimmed = auth_raw.trim();
+            // Tolerate optional leading "n " prefix while keeping canonical "token=" / "keyauth=".
+            let payload = trimmed.strip_prefix("n ").unwrap_or(trimmed).trim();
+
+            if let Some(cand_token) = payload.strip_prefix("token=")
+                && let Some(ref expected) = token
+                && constant_time_eq_str(expected, cand_token)
+            {
+                return Ok(());
+            }
+
+            if let Some(keyauth) = payload.strip_prefix("keyauth=")
+                && let Some(ref path) = authorized_keys_path
+                && let Some((pub_32, sig_vec)) = parse_keyauth_payload(keyauth)
+            {
+                match load_authorized_keys_file(path) {
+                    Ok(allowed_keys) if !allowed_keys.is_empty() => {
+                        if verify_session_auth(
+                            &allowed_keys,
+                            &pub_32,
+                            &sig_vec,
+                            session_id,
+                            &server_fp,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    Ok(_) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            "authorized_keys file has no valid unrestricted ssh-ed25519 keys; denying login"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "failed to read authorized_keys file on login; failing closed"
+                        );
+                    }
+                }
+            }
+        }
+
+        Err(
+            "unauthorized: valid NSH token or authorized_keys Ed25519 signature required"
+                .to_owned(),
+        )
+    }))
+}
+
+fn parse_keyauth_payload(keyauth: &str) -> Option<([u8; 32], Vec<u8>)> {
+    let (pub_hex, sig_hex) = keyauth.split_once(':')?;
+    let pub_vec = hex::decode(pub_hex).ok()?;
+    let sig_vec = hex::decode(sig_hex).ok()?;
+    if pub_vec.len() != 32 {
+        return None;
+    }
+    let mut pub_32 = [0u8; 32];
+    pub_32.copy_from_slice(&pub_vec);
+    Some((pub_32, sig_vec))
+}
+
 fn parse_authorized_keys_line(line: &str) -> Option<[u8; 32]> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
 
-    let (first, rest) = next_token_respecting_quotes(trimmed)?;
-    let b64_token = if first == "ssh-ed25519" {
-        next_token_respecting_quotes(rest)?.0
-    } else {
-        // Optional OpenSSH key options prefix (e.g. `no-pty,command="..." ssh-ed25519 <b64>`).
-        let (second, rest2) = next_token_respecting_quotes(rest)?;
-        if second != "ssh-ed25519" {
-            return None;
+    let mut tokens = trimmed.split_ascii_whitespace();
+    let first = tokens.next()?;
+    if first != "ssh-ed25519" {
+        if trimmed.contains("ssh-ed25519") {
+            tracing::debug!(
+                leading_token = first,
+                "rejecting option-restricted or cert-authority authorized_keys entry (fail-closed)"
+            );
+        } else {
+            tracing::debug!(
+                leading_token = first,
+                "skipping non-ssh-ed25519 authorized_keys entry"
+            );
         }
-        next_token_respecting_quotes(rest2)?.0
-    };
+        return None;
+    }
 
+    let b64_token = tokens.next()?;
     let blob = BASE64_STANDARD
         .decode(b64_token)
         .or_else(|_| BASE64_NO_PAD.decode(b64_token))
         .ok()?;
     parse_ssh_ed25519_wire_pubkey(&blob).ok()
-}
-
-fn next_token_respecting_quotes(input: &str) -> Option<(&str, &str)> {
-    let s = input.trim_start_matches([' ', '\t']);
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut end = bytes.len();
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_quotes = false;
-            }
-        } else if b == b'"' {
-            in_quotes = true;
-        } else if b == b' ' || b == b'\t' {
-            end = i;
-            break;
-        }
-    }
-
-    Some((&s[..end], &s[end..]))
 }
 
 fn parse_ssh_ed25519_wire_pubkey(mut blob: &[u8]) -> Result<[u8; 32]> {
@@ -429,7 +490,6 @@ fn write_ssh_string(out: &mut Vec<u8>, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -534,7 +594,7 @@ mod tests {
         assert_eq!(parsed_seed, seed);
         assert_eq!(parsed_pub, pub_32);
 
-        let (_pem2, pub_line2, _seed2, pub2_32) = make_synthetic_openssh_ed25519_keypair("bob@nsh");
+        let (_pem2, pub_line2, _seed2, _pub2_32) = make_synthetic_openssh_ed25519_keypair("bob@nsh");
 
         let authorized_keys_content = format!(
             "# Leading comment\n\
@@ -546,7 +606,8 @@ mod tests {
         );
 
         let parsed = parse_openssh_ed25519_pubkeys(&authorized_keys_content);
-        assert_eq!(parsed, vec![pub_32, pub2_32]);
+        // Option-prefixed key (bob@nsh) must be strictly rejected (fail-closed).
+        assert_eq!(parsed, vec![pub_32]);
 
         let sid = generate_session_id();
         let fp = "nsh-fp:deadbeef01234567";
@@ -846,5 +907,250 @@ mod tests {
         );
         handle_b.shutdown();
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn parse_authorized_keys_strictly_rejects_options_and_cert_authority() {
+        let (_pem_ok, pub_line_ok, _seed_ok, pub_ok) =
+            make_synthetic_openssh_ed25519_keypair("clean@nsh");
+        let (_pem_cmd, pub_line_cmd, _, _) =
+            make_synthetic_openssh_ed25519_keypair("cmd@nsh");
+        let (_pem_res, pub_line_res, _, _) =
+            make_synthetic_openssh_ed25519_keypair("restrict@nsh");
+        let (_pem_from, pub_line_from, _, _) =
+            make_synthetic_openssh_ed25519_keypair("from@nsh");
+        let (_pem_exp, pub_line_exp, _, _) =
+            make_synthetic_openssh_ed25519_keypair("expiry@nsh");
+        let (_pem_ca, pub_line_ca, _, _) =
+            make_synthetic_openssh_ed25519_keypair("ca@nsh");
+        let (_pem_nopty, pub_line_nopty, _, _) =
+            make_synthetic_openssh_ed25519_keypair("nopty@nsh");
+
+        // Individual line rejections:
+        assert_eq!(
+            parse_authorized_keys_line(&format!("command=\"echo hi\" {pub_line_cmd}")),
+            None,
+            "command= option must be rejected"
+        );
+        assert_eq!(
+            parse_authorized_keys_line(&format!("restrict {pub_line_res}")),
+            None,
+            "restrict option must be rejected"
+        );
+        assert_eq!(
+            parse_authorized_keys_line(&format!("from=\"10.0.0.1\" {pub_line_from}")),
+            None,
+            "from= option must be rejected"
+        );
+        assert_eq!(
+            parse_authorized_keys_line(&format!("expiry-time=\"20200101\" {pub_line_exp}")),
+            None,
+            "expiry-time= option must be rejected"
+        );
+        assert_eq!(
+            parse_authorized_keys_line(&format!("cert-authority {pub_line_ca}")),
+            None,
+            "cert-authority key must be rejected"
+        );
+        assert_eq!(
+            parse_authorized_keys_line(&format!("no-pty {pub_line_nopty}")),
+            None,
+            "no-pty option must be rejected"
+        );
+
+        // Clean unrestricted ssh-ed25519 key with comment -> accepted.
+        assert_eq!(parse_authorized_keys_line(&pub_line_ok), Some(pub_ok));
+
+        // Combined file: only the single unrestricted key is parsed.
+        let combined = format!(
+            "command=\"echo hi\" {pub_line_cmd}\n\
+             restrict {pub_line_res}\n\
+             from=\"10.0.0.1\" {pub_line_from}\n\
+             expiry-time=\"20200101\" {pub_line_exp}\n\
+             cert-authority {pub_line_ca}\n\
+             no-pty {pub_line_nopty}\n\
+             {pub_line_ok}\n"
+        );
+        assert_eq!(parse_openssh_ed25519_pubkeys(&combined), vec![pub_ok]);
+    }
+
+    async fn try_key_login(
+        handle: &NshdHandle,
+        seed: &[u8; 32],
+        pubkey: &[u8; 32],
+    ) -> std::result::Result<AgileSessionClient, TransportError> {
+        let sid = generate_session_id();
+        let sig = sign_session_auth(seed, &sid, &handle.fingerprint).expect("sign session auth");
+        let mut cfg = AgileConfig::new(
+            handle.quic_addr,
+            handle.h2_addr,
+            "localhost",
+            Some(handle.fingerprint.clone()),
+        );
+        cfg.term = encode_term_with_ed25519_sig("xterm-256color", pubkey, &sig);
+        AgileSessionClient::connect_with_session_id(cfg, sid).await
+    }
+
+    #[tokio::test]
+    async fn restricted_and_cert_authority_keys_are_refused_live() {
+        let dir = temp_dir("restricted-live");
+        let (_, pub_line_ok, seed_ok, pub_ok) =
+            make_synthetic_openssh_ed25519_keypair("unrestricted@nsh");
+        let (_, pub_line_cmd, seed_cmd, pub_cmd) =
+            make_synthetic_openssh_ed25519_keypair("cmd@nsh");
+        let (_, pub_line_res, seed_res, pub_res) =
+            make_synthetic_openssh_ed25519_keypair("restrict@nsh");
+        let (_, pub_line_from, seed_from, pub_from) =
+            make_synthetic_openssh_ed25519_keypair("from@nsh");
+        let (_, pub_line_exp, seed_exp, pub_exp) =
+            make_synthetic_openssh_ed25519_keypair("expiry@nsh");
+        let (_, pub_line_ca, seed_ca, pub_ca) =
+            make_synthetic_openssh_ed25519_keypair("ca@nsh");
+
+        let auth_keys_path = dir.join("authorized_keys");
+        let content = format!(
+            "{pub_line_ok}\n\
+             command=\"echo hi\" {pub_line_cmd}\n\
+             restrict {pub_line_res}\n\
+             from=\"127.0.0.1\" {pub_line_from}\n\
+             expiry-time=\"20200101\" {pub_line_exp}\n\
+             cert-authority {pub_line_ca}\n"
+        );
+        fs::write(&auth_keys_path, content).unwrap();
+
+        let cfg = NshdConfig {
+            quic_listen: localhost_ephemeral(),
+            h2_listen: localhost_ephemeral(),
+            identity_dir: dir.join("identity"),
+            audit_log: None,
+            stdio_mode: false,
+            session_ttl_secs: 600,
+        };
+        let handle = NshdHandle::start_with_auth(
+            cfg,
+            NshdAuthOptions {
+                auth_token: None,
+                authorized_keys: Some(auth_keys_path),
+                ephemeral: false,
+            },
+        )
+        .await
+        .expect("start nshd with mixed authorized_keys");
+
+        // Unrestricted key must succeed.
+        let client = try_key_login(&handle, &seed_ok, &pub_ok)
+            .await
+            .expect("unrestricted key must succeed");
+        assert_eq!(handle.total_accepted_sessions(), 1);
+        client.close().await;
+
+        // Every single restricted / cert-authority key MUST be refused with 401.
+        let forbidden_keys = [
+            ("command=", &seed_cmd, &pub_cmd),
+            ("restrict", &seed_res, &pub_res),
+            ("from=", &seed_from, &pub_from),
+            ("expiry-time=", &seed_exp, &pub_exp),
+            ("cert-authority", &seed_ca, &pub_ca),
+        ];
+        for (label, seed, pubkey) in forbidden_keys {
+            let err = try_key_login(&handle, seed, pubkey)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{label} key must be refused"));
+            assert!(
+                matches!(err, TransportError::CarrierAttachRejected { code: 401, .. }),
+                "expected 401 for {label} key, got {err:?}"
+            );
+        }
+        assert_eq!(handle.total_accepted_sessions(), 1);
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn removed_key_is_refused_immediately_without_restart() {
+        let dir = temp_dir("live-reload");
+        let (_, pub_line_a, seed_a, pub_a) = make_synthetic_openssh_ed25519_keypair("key-a@nsh");
+        let (_, pub_line_b, seed_b, pub_b) = make_synthetic_openssh_ed25519_keypair("key-b@nsh");
+
+        let auth_keys_path = dir.join("authorized_keys");
+        fs::write(&auth_keys_path, format!("{pub_line_a}\n")).unwrap();
+
+        let cfg = NshdConfig {
+            quic_listen: localhost_ephemeral(),
+            h2_listen: localhost_ephemeral(),
+            identity_dir: dir.join("identity"),
+            audit_log: None,
+            stdio_mode: false,
+            session_ttl_secs: 600,
+        };
+        let handle = NshdHandle::start_with_auth(
+            cfg,
+            NshdAuthOptions {
+                auth_token: None,
+                authorized_keys: Some(auth_keys_path.clone()),
+                ephemeral: false,
+            },
+        )
+        .await
+        .expect("start nshd with key A");
+
+        // 1. Key A logs in cleanly.
+        let client_a = try_key_login(&handle, &seed_a, &pub_a)
+            .await
+            .expect("Key A must succeed initially");
+        assert_eq!(handle.total_accepted_sessions(), 1);
+        client_a.close().await;
+
+        // 2. Overwrite authorized_keys removing Key A and adding Key B WITHOUT restarting nshd.
+        fs::write(&auth_keys_path, format!("{pub_line_b}\n")).unwrap();
+
+        // Key A must be IMMEDIATELY refused with 401.
+        let err_a = try_key_login(&handle, &seed_a, &pub_a)
+            .await
+            .err()
+            .expect("removed Key A must be refused immediately");
+        assert!(
+            matches!(err_a, TransportError::CarrierAttachRejected { code: 401, .. }),
+            "expected 401 for removed Key A, got {err_a:?}"
+        );
+
+        // Key B must IMMEDIATELY succeed without restarting nshd.
+        let client_b = try_key_login(&handle, &seed_b, &pub_b)
+            .await
+            .expect("newly added Key B must succeed immediately");
+        assert_eq!(handle.total_accepted_sessions(), 2);
+        client_b.close().await;
+
+        // 3. Emptying authorized_keys -> BOTH Key A and Key B refused with 401 (fail-closed).
+        fs::write(&auth_keys_path, "").unwrap();
+        for (label, seed, pubkey) in [("Key A (empty)", &seed_a, &pub_a), ("Key B (empty)", &seed_b, &pub_b)] {
+            let err = try_key_login(&handle, seed, pubkey)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be refused when file is empty"));
+            assert!(
+                matches!(err, TransportError::CarrierAttachRejected { code: 401, .. }),
+                "expected 401 for {label}, got {err:?}"
+            );
+        }
+
+        // 4. Deleting authorized_keys -> BOTH Key A and Key B refused with 401 (fail-closed).
+        fs::remove_file(&auth_keys_path).unwrap();
+        for (label, seed, pubkey) in [("Key A (deleted)", &seed_a, &pub_a), ("Key B (deleted)", &seed_b, &pub_b)] {
+            let err = try_key_login(&handle, seed, pubkey)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be refused when file is deleted"));
+            assert!(
+                matches!(err, TransportError::CarrierAttachRejected { code: 401, .. }),
+                "expected 401 for {label}, got {err:?}"
+            );
+        }
+        assert_eq!(handle.total_accepted_sessions(), 2);
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

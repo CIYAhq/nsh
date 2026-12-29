@@ -568,31 +568,29 @@ pub async fn bootstrap_ephemeral_session(spec: &TargetSpec) -> Result<AutoConnec
         ));
     }
 
-    let Some(local_nshd) = locate_local_nshd() else {
-        return Ok(AutoConnectOutcome::FallbackLegacySsh(
-            "local nshd binary not found alongside nsh or on $PATH".into(),
-        ));
-    };
-
     let local_os = normalize_os(std::env::consts::OS);
     let local_arch = normalize_arch(std::env::consts::ARCH);
-    let bootstrap_spec = match BootstrapSpec::from_binary_path(
-        &local_nshd,
-        format!("{local_os} {local_arch}"),
-        env!("CARGO_PKG_VERSION"),
-    ) {
-        Ok(s) => s,
-        Err(err) => {
-            return Ok(AutoConnectOutcome::FallbackLegacySsh(format!(
-                "failed to hash local nshd: {err}"
-            )));
-        }
-    };
+    let local_nshd = locate_local_nshd();
+    let local_spec = local_nshd.as_ref().and_then(|path| {
+        BootstrapSpec::from_binary_path(
+            path,
+            format!("{local_os} {local_arch}"),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .ok()
+    });
 
     let base_args = build_ssh_base_args(spec);
 
     // Step 1: Probe remote platform & cache status over SSH.
-    let probe_cmd = bootstrap_spec.build_probe_command();
+    let probe_spec_for_cmd = local_spec.clone().unwrap_or_else(|| {
+        BootstrapSpec::from_binary_bytes(
+            b"",
+            format!("{local_os} {local_arch}"),
+            env!("CARGO_PKG_VERSION"),
+        )
+    });
+    let probe_cmd = probe_spec_for_cmd.build_probe_command();
     let probe_out = Command::new("ssh")
         .args(&base_args)
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--"])
@@ -631,23 +629,84 @@ pub async fn bootstrap_ephemeral_session(spec: &TargetSpec) -> Result<AutoConnec
         }
     };
 
-    // Step 2: Check OS / arch compatibility.
+    // Step 2: Resolve matching `nshd` binary for the remote `(os, arch)`.
+    // On same-platform with a local `nshd`, reuse the fast single-probe result.
+    // On cross-platform (e.g. macOS arm64 laptop -> Linux x86_64 server), fetch & verify
+    // the matching release binary via `resolve_binaries_for_platform`.
     let remote_os = normalize_os(&probe.os);
     let remote_arch = normalize_arch(&probe.arch);
-    if remote_os != local_os || remote_arch != local_arch {
-        return Ok(AutoConnectOutcome::FallbackLegacySsh(format!(
-            "remote platform {}/{} differs from local {}/{}",
-            probe.os, probe.arch, local_os, local_arch
-        )));
+
+    enum BootstrapPayload {
+        LocalFile(PathBuf),
+        InMemory(Vec<u8>),
     }
 
-    // Step 3: Stream local nshd into remote cache if not already present.
-    if !probe.cached {
+    let (target_spec, target_bin_path, is_cached, payload) =
+        if remote_os == local_os
+            && remote_arch == local_arch
+            && let (Some(spec_local), Some(path_local)) = (local_spec, local_nshd)
+        {
+            (
+                spec_local,
+                probe.bin_path.clone(),
+                probe.cached,
+                BootstrapPayload::LocalFile(path_local),
+            )
+        } else {
+            let resolved = match crate::updater::resolve_binaries_for_platform(
+                &remote_os,
+                &remote_arch,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    return Ok(AutoConnectOutcome::FallbackLegacySsh(format!(
+                        "remote platform {}/{} differs from local {}/{} and cross-platform fetch failed: {err:#}",
+                        probe.os, probe.arch, local_os, local_arch
+                    )));
+                }
+            };
+            let cross_spec = BootstrapSpec::from_binary_bytes(
+                &resolved.nshd_bytes,
+                format!("{remote_os} {remote_arch}"),
+                env!("CARGO_PKG_VERSION"),
+            );
+            let cross_bin_path = format!(
+                "{}/{}",
+                probe.cache_dir.trim_end_matches('/'),
+                cross_spec.remote_binary_name()
+            );
+            let check_cmd = format!("test -x {}", shell_single_quote(&cross_bin_path));
+            let already_cached = Command::new("ssh")
+                .args(&base_args)
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--"])
+                .arg(&spec.host)
+                .arg(&check_cmd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            (
+                cross_spec,
+                cross_bin_path,
+                already_cached,
+                BootstrapPayload::InMemory(resolved.nshd_bytes),
+            )
+        };
+
+    // Step 3: Stream matching nshd into remote cache if not already present.
+    if !is_cached {
         eprintln!(
-            "nsh: first-time setup on {} (~6 MB, zero root)...",
+            "nsh: first-time setup on {} ({remote_os}/{remote_arch}, ~6 MB, zero root)...",
             spec.host
         );
-        let install_cmd = match bootstrap_spec.build_install_command(&probe.cache_dir) {
+        let install_cmd = match target_spec.build_install_command(&probe.cache_dir) {
             Ok(c) => c,
             Err(err) => {
                 return Ok(AutoConnectOutcome::FallbackLegacySsh(format!(
@@ -675,20 +734,22 @@ pub async fn bootstrap_ephemeral_session(spec: &TargetSpec) -> Result<AutoConnec
         };
 
         if let Some(mut stdin) = child.stdin.take() {
-            let mut file = match tokio::fs::File::open(&local_nshd).await {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = child.kill().await;
-                    return Ok(AutoConnectOutcome::FallbackLegacySsh(format!(
-                        "open local nshd for upload: {err}"
-                    )));
-                }
+            let stream_res = match &payload {
+                BootstrapPayload::LocalFile(path) => match tokio::fs::File::open(path).await {
+                    Ok(mut file) => tokio::io::copy(&mut file, &mut stdin)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("stream nshd over ssh stdin: {e}")),
+                    Err(err) => Err(format!("open local nshd for upload: {err}")),
+                },
+                BootstrapPayload::InMemory(bytes) => stdin
+                    .write_all(bytes)
+                    .await
+                    .map_err(|e| format!("stream nshd bytes over ssh stdin: {e}")),
             };
-            if let Err(err) = tokio::io::copy(&mut file, &mut stdin).await {
+            if let Err(reason) = stream_res {
                 let _ = child.kill().await;
-                return Ok(AutoConnectOutcome::FallbackLegacySsh(format!(
-                    "stream nshd over ssh stdin: {err}"
-                )));
+                return Ok(AutoConnectOutcome::FallbackLegacySsh(reason));
             }
             let _ = stdin.shutdown().await;
         }
@@ -713,7 +774,7 @@ pub async fn bootstrap_ephemeral_session(spec: &TargetSpec) -> Result<AutoConnec
 
     // Step 4: Start ephemeral daemonized nshd with 256-bit one-time token on stdin.
     let token = generate_ephemeral_token_hex();
-    let launch_cmd = build_ephemeral_launch_command(&probe.bin_path);
+    let launch_cmd = build_ephemeral_launch_command(&target_bin_path);
 
     let mut launch_child = match Command::new("ssh")
         .args(&base_args)
@@ -882,88 +943,83 @@ pub async fn connect_smart(
 // 5. Permanent Remote Server Installer (`nsh install-server <host>`)
 // ============================================================================
 
-/// Install `nshd` (and `nsh` if present) on a remote host over SSH with BLAKE3 verification,
-/// configure a persistent `nshd.service` unit (`KillMode=process`), start it, save the server's
-/// `nsh-fp:...` into local `~/.nsh/known_hosts`, and print a 4-line summary.
-pub async fn install_remote_server(
-    host: &str,
-    ssh_config_opt: Option<&Path>,
-    binary_opt: Option<&Path>,
-    system_mode: bool,
-) -> Result<()> {
-    let overrides = TargetOverrides {
-        ssh_config_path: ssh_config_opt.map(Path::to_path_buf),
-        ..Default::default()
-    };
-    let spec = TargetSpec::parse(host, &overrides)?;
-
-    let local_nshd = match binary_opt {
-        Some(p) => {
-            if !p.is_file() {
-                bail!("specified --binary '{}' does not exist", p.display());
-            }
-            p.to_path_buf()
-        }
-        None => locate_local_nshd().ok_or_else(|| {
-            anyhow!("could not locate local nshd binary; pass --binary /path/to/nshd")
-        })?,
-    };
-    let local_nsh = local_nshd
-        .parent()
-        .map(|d| d.join("nsh"))
-        .filter(|p| p.is_file());
-
-    let local_os = normalize_os(std::env::consts::OS);
-    let local_arch = normalize_arch(std::env::consts::ARCH);
-    let nshd_spec = BootstrapSpec::from_binary_path(
-        &local_nshd,
-        format!("{local_os} {local_arch}"),
-        env!("CARGO_PKG_VERSION"),
-    )?;
-
-    let base_args = build_ssh_base_args(&spec);
-    let dest_dir = if system_mode {
-        "/usr/local/bin"
+/// Build the POSIX shell script that streams a binary from stdin to a temporary file,
+/// enforces exact byte-length AND mandatory fail-closed SHA-256 verification
+/// (`sha256sum` -> `shasum -a 256` -> `openssl dgst -sha256`), and atomically installs it
+/// with `0755` permissions.
+///
+/// Exit codes on failure:
+/// - `21`: byte-length mismatch
+/// - `22`: SHA-256 checksum mismatch
+/// - `23`: no SHA-256 tool (`sha256sum`/`shasum`/`openssl`) available on remote host (fail closed)
+pub fn build_verified_upload_command(
+    expected_size: u64,
+    expected_sha256_hex: &str,
+    dest_dir: &str,
+    binary_name: &str,
+    use_sudo: bool,
+) -> String {
+    let expected_sha256 = expected_sha256_hex.to_ascii_lowercase();
+    if use_sudo {
+        format!(
+            "sh -c '\
+            set -e; \
+            TMP=\"/tmp/.{binary_name}.upload.$$\"; \
+            trap \"rm -f \\\"$TMP\\\"\" EXIT INT TERM; \
+            head -c {expected_size} > \"$TMP\"; \
+            ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \\t\\r\\n\"); \
+            if [ \"$ACTUAL_SZ\" != \"{expected_size}\" ]; then exit 21; fi; \
+            if command -v sha256sum >/dev/null 2>&1; then \
+                ACTUAL_SHA=$(sha256sum \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
+            elif command -v shasum >/dev/null 2>&1; then \
+                ACTUAL_SHA=$(shasum -a 256 \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
+            elif command -v openssl >/dev/null 2>&1; then \
+                ACTUAL_SHA=$(openssl dgst -sha256 \"$TMP\" | awk \"{{print \\$NF}}\" | tr \"A-Z\" \"a-z\"); \
+            else \
+                exit 23; \
+            fi; \
+            if [ \"$ACTUAL_SHA\" != \"{expected_sha256}\" ]; then exit 22; fi; \
+            STAGE=\"{dest_dir}/.{binary_name}.upload.$$\"; \
+            sudo mkdir -p \"{dest_dir}\"; \
+            sudo install -m 0755 \"$TMP\" \"$STAGE\"; \
+            sudo mv -f \"$STAGE\" \"{dest_dir}/{binary_name}\"; \
+            rm -f \"$TMP\"; \
+            trap - EXIT INT TERM\
+            '"
+        )
     } else {
-        "$HOME/.local/bin"
-    };
-
-    // 1. Upload `nshd` with exact byte-length + BLAKE3 verification.
-    upload_verified_binary_over_ssh(
-        &base_args,
-        &spec.host,
-        &local_nshd,
-        &nshd_spec.expected_blake3_hex,
-        nshd_spec.binary_size,
-        dest_dir,
-        "nshd",
-        system_mode,
-    )
-    .await
-    .context("upload verified nshd binary to remote host")?;
-
-    // 2. Upload sibling `nsh` client binary if present.
-    if let Some(ref nsh_path) = local_nsh
-        && let Ok(nsh_spec) = BootstrapSpec::from_binary_path(
-            nsh_path,
-            format!("{local_os} {local_arch}"),
-            env!("CARGO_PKG_VERSION"),
+        format!(
+            "sh -c '\
+            set -e; \
+            mkdir -p \"{dest_dir}\"; \
+            TMP=\"{dest_dir}/.{binary_name}.upload.$$\"; \
+            trap \"rm -f \\\"$TMP\\\"\" EXIT INT TERM; \
+            head -c {expected_size} > \"$TMP\"; \
+            ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \\t\\r\\n\"); \
+            if [ \"$ACTUAL_SZ\" != \"{expected_size}\" ]; then exit 21; fi; \
+            if command -v sha256sum >/dev/null 2>&1; then \
+                ACTUAL_SHA=$(sha256sum \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
+            elif command -v shasum >/dev/null 2>&1; then \
+                ACTUAL_SHA=$(shasum -a 256 \"$TMP\" | awk \"{{print \\$1}}\" | tr \"A-Z\" \"a-z\"); \
+            elif command -v openssl >/dev/null 2>&1; then \
+                ACTUAL_SHA=$(openssl dgst -sha256 \"$TMP\" | awk \"{{print \\$NF}}\" | tr \"A-Z\" \"a-z\"); \
+            else \
+                exit 23; \
+            fi; \
+            if [ \"$ACTUAL_SHA\" != \"{expected_sha256}\" ]; then exit 22; fi; \
+            chmod 755 \"$TMP\"; \
+            mv -f \"$TMP\" \"{dest_dir}/{binary_name}\"; \
+            trap - EXIT INT TERM\
+            '"
         )
-    {
-        let _ = upload_verified_binary_over_ssh(
-            &base_args,
-            &spec.host,
-            nsh_path,
-            &nsh_spec.expected_blake3_hex,
-            nsh_spec.binary_size,
-            dest_dir,
-            "nsh",
-            system_mode,
-        )
-        .await;
     }
+}
 
-    // 3. Configure systemd service (`~/.config/systemd/user/nshd.service`) and start it.
+/// Build the remote POSIX shell script that installs `~/.config/systemd/user/nshd.service`,
+/// runs `systemctl --user daemon-reload && systemctl --user enable nshd.service && systemctl --user restart nshd.service`
+/// (always restarting on repeat install without swallowing stderr), polls `is-active` for up to 3 seconds,
+/// and prints `systemctl status` + `journalctl -n 20` diagnostics on any failure.
+pub fn build_install_systemd_script(system_mode: bool) -> String {
     let bin_exec_path = if system_mode {
         "/usr/local/bin/nshd"
     } else {
@@ -987,9 +1043,17 @@ pub async fn install_remote_server(
          WantedBy=default.target\n"
     );
 
-    let setup_script = format!(
+    format!(
         "sh -c '\
         set -e; \
+        dump_diag() {{ \
+            echo \"--- systemctl --user status nshd.service ---\" >&2; \
+            systemctl --user status nshd.service --no-pager >&2 || true; \
+            echo \"--- journalctl --user -u nshd.service -n 20 ---\" >&2; \
+            if command -v journalctl >/dev/null 2>&1; then \
+                journalctl --user -u nshd.service -n 20 --no-pager >&2 || true; \
+            fi; \
+        }}; \
         mkdir -p \"$HOME/.config/systemd/user\" \"$HOME/.nsh\"; \
         cat > \"$HOME/.config/systemd/user/nshd.service\" <<\"EOF\"\n\
         {service_unit}\
@@ -997,18 +1061,209 @@ pub async fn install_remote_server(
         if command -v loginctl >/dev/null 2>&1; then \
             loginctl enable-linger \"${{USER:-$(id -un)}}\" >/dev/null 2>&1 || true; \
         fi; \
-        if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable --now nshd.service >/dev/null 2>&1; then \
-            echo SYSTEMD_ACTIVE=1; \
-        else \
-            echo SYSTEMD_ACTIVE=0; \
+        if ! command -v systemctl >/dev/null 2>&1; then \
+            echo \"systemctl not found on remote host\" >&2; \
+            exit 30; \
         fi; \
-        sleep 1; \
+        if ! (systemctl --user daemon-reload && systemctl --user enable nshd.service && systemctl --user restart nshd.service); then \
+            dump_diag; \
+            exit 31; \
+        fi; \
+        for _i in 1 2 3 4 5 6; do \
+            if systemctl --user is-active --quiet nshd.service && [ -f \"$HOME/.nsh/identity/fingerprint.txt\" ]; then \
+                break; \
+            fi; \
+            sleep 0.5 2>/dev/null || sleep 1; \
+        done; \
+        if ! systemctl --user is-active --quiet nshd.service; then \
+            echo \"nshd.service is not active after restart\" >&2; \
+            dump_diag; \
+            exit 32; \
+        fi; \
+        echo SYSTEMD_ACTIVE=1; \
         if [ -f \"$HOME/.nsh/identity/fingerprint.txt\" ]; then \
             printf \"HOST_FP=%s\\n\" \"$(cat \"$HOME/.nsh/identity/fingerprint.txt\")\"; \
         fi\
         '"
-    );
+    )
+}
 
+/// Build the on-box loopback health verification script run over SSH when external ports
+/// 4433/4434 do not answer directly (e.g., due to a cloud firewall / security group).
+pub fn build_loopback_verify_script(system_mode: bool) -> String {
+    let remote_nsh = if system_mode {
+        "/usr/local/bin/nsh"
+    } else {
+        "$HOME/.local/bin/nsh"
+    };
+    format!(
+        "sh -c '\
+        dump_diag() {{ \
+            echo \"--- systemctl --user status nshd.service ---\" >&2; \
+            systemctl --user status nshd.service --no-pager >&2 || true; \
+            echo \"--- journalctl --user -u nshd.service -n 20 ---\" >&2; \
+            if command -v journalctl >/dev/null 2>&1; then \
+                journalctl --user -u nshd.service -n 20 --no-pager >&2 || true; \
+            fi; \
+        }}; \
+        if ! systemctl --user is-active --quiet nshd.service; then \
+            echo \"nshd.service is not active\" >&2; \
+            dump_diag; \
+            exit 32; \
+        fi; \
+        if [ ! -f \"$HOME/.nsh/identity/fingerprint.txt\" ]; then \
+            sleep 1; \
+        fi; \
+        if [ -f \"$HOME/.nsh/identity/fingerprint.txt\" ]; then \
+            printf \"HOST_FP=%s\\n\" \"$(cat \"$HOME/.nsh/identity/fingerprint.txt\")\"; \
+        fi; \
+        REMOTE_NSH=\"{remote_nsh}\"; \
+        if [ -x \"$REMOTE_NSH\" ]; then \
+            DOC_OUT=$(\"$REMOTE_NSH\" doctor --json 127.0.0.1:4433,4434 2>&1); \
+            DOC_RC=$?; \
+            if [ \"$DOC_RC\" -eq 0 ]; then \
+                echo \"LOOPBACK_OK=1\"; \
+                echo \"LOOPBACK_METHOD=doctor\"; \
+                exit 0; \
+            fi; \
+            case \"$DOC_OUT\" in \
+                *401*|*Unauthorized*|*unauthorized*) \
+                    echo \"LOOPBACK_OK=1\"; \
+                    echo \"LOOPBACK_METHOD=doctor-auth-challenge\"; \
+                    exit 0; \
+                    ;; \
+            esac; \
+            echo \"Remote loopback check failed (rc=$DOC_RC): $DOC_OUT\" >&2; \
+            dump_diag; \
+            exit 34; \
+        fi; \
+        if command -v ss >/dev/null 2>&1; then \
+            if ss -Huln 2>/dev/null | grep -Eq \":4433([[:space:]]|$)\" && ss -Htln 2>/dev/null | grep -Eq \":4434([[:space:]]|$)\"; then \
+                echo \"LOOPBACK_OK=1\"; \
+                echo \"LOOPBACK_METHOD=ss\"; \
+                exit 0; \
+            fi; \
+        fi; \
+        echo \"nshd is not answering on 127.0.0.1:4433/4434\" >&2; \
+        dump_diag; \
+        exit 34\
+        '"
+    )
+}
+
+fn parse_remote_platform_probe(stdout: &str) -> Result<(String, String)> {
+    let mut os = None;
+    let mut arch = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("OS=") {
+            os = Some(normalize_os(v));
+        } else if let Some(v) = trimmed.strip_prefix("ARCH=") {
+            arch = Some(normalize_arch(v));
+        }
+    }
+    let os = os
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("remote platform probe missing OS= line"))?;
+    let arch = arch
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("remote platform probe missing ARCH= line"))?;
+    Ok((os, arch))
+}
+
+/// Install `nshd` (and `nsh` if present) on a remote host over SSH with cross-platform binary
+/// resolution and mandatory fail-closed SHA-256 verification, configure & restart
+/// `systemd --user nshd.service` (`KillMode=process`), verify `nshd` is actively running AND
+/// answering on ports 4433/4434 before reporting success, and save the server's `nsh-fp:...`
+/// into local `~/.nsh/known_hosts`.
+pub async fn install_remote_server(
+    host: &str,
+    ssh_config_opt: Option<&Path>,
+    binary_opt: Option<&Path>,
+    from_url_opt: Option<&str>,
+    system_mode: bool,
+) -> Result<()> {
+    let overrides = TargetOverrides {
+        ssh_config_path: ssh_config_opt.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let spec = TargetSpec::parse(host, &overrides)?;
+    let base_args = build_ssh_base_args(&spec);
+    let dest_dir = if system_mode {
+        "/usr/local/bin"
+    } else {
+        "$HOME/.local/bin"
+    };
+
+    // 1. Probe remote (uname -s, uname -m) FIRST so cross-platform deploys (e.g. Mac -> Linux)
+    //    fetch the exact matching platform binary instead of uploading a host Mach-O/wrong-arch binary.
+    let platform_probe_cmd = "sh -c 'printf \"OS=%s\\nARCH=%s\\n\" \"$(uname -s)\" \"$(uname -m)\"'";
+    let platform_out = Command::new("ssh")
+        .args(&base_args)
+        .arg("--")
+        .arg(&spec.host)
+        .arg(platform_probe_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| format!("probe remote OS/arch on {host} over ssh"))?;
+
+    if !platform_out.status.success() {
+        bail!(
+            "remote OS/arch probe on {host} failed (status={:?}): {}",
+            platform_out.status.code(),
+            String::from_utf8_lossy(&platform_out.stderr).trim()
+        );
+    }
+
+    let (remote_os, remote_arch) =
+        parse_remote_platform_probe(&String::from_utf8_lossy(&platform_out.stdout))?;
+
+    // 2. Resolve platform-matched binaries (local if same OS/arch, or BLAKE3-verified release cache/URL).
+    let resolved = crate::updater::resolve_binaries_for_platform(
+        &remote_os,
+        &remote_arch,
+        binary_opt,
+        from_url_opt,
+    )
+    .await
+    .with_context(|| format!("resolve binaries for {host} ({remote_os}/{remote_arch})"))?;
+
+    // 3. Upload `nshd` with mandatory fail-closed byte-length + SHA-256 verification.
+    upload_verified_binary_over_ssh(
+        &base_args,
+        &spec.host,
+        &resolved.nshd_bytes,
+        &resolved.nshd_sha256,
+        dest_dir,
+        "nshd",
+        system_mode,
+    )
+    .await
+    .context("upload verified nshd binary to remote host")?;
+
+    // 4. Upload matching `nsh` client binary if resolved.
+    if let (Some(nsh_bytes), Some(nsh_sha256)) = (
+        resolved.nsh_bytes.as_deref(),
+        resolved.nsh_sha256.as_deref(),
+    ) {
+        upload_verified_binary_over_ssh(
+            &base_args,
+            &spec.host,
+            nsh_bytes,
+            nsh_sha256,
+            dest_dir,
+            "nsh",
+            system_mode,
+        )
+        .await
+        .context("upload verified nsh binary to remote host")?;
+    }
+
+    // 5. Configure systemd user service, always restart, and poll `is-active` (no swallowed errors!).
+    let setup_script = build_install_systemd_script(system_mode);
     let setup_out = Command::new("ssh")
         .args(&base_args)
         .arg("--")
@@ -1019,12 +1274,20 @@ pub async fn install_remote_server(
         .stderr(Stdio::piped())
         .output()
         .await
-        .context("configure remote systemd nshd.service over ssh")?;
+        .context("configure and start remote systemd nshd.service over ssh")?;
 
     if !setup_out.status.success() {
+        let stderr = String::from_utf8_lossy(&setup_out.stderr);
+        let stdout = String::from_utf8_lossy(&setup_out.stdout);
         bail!(
-            "remote systemd setup failed: {}",
-            String::from_utf8_lossy(&setup_out.stderr).trim()
+            "nshd.service failed to start on {host} (exit={:?}):\n{}{}",
+            setup_out.status.code(),
+            stderr.trim(),
+            if stdout.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\nstdout:\n{}", stdout.trim())
+            }
         );
     }
 
@@ -1043,16 +1306,75 @@ pub async fn install_remote_server(
         }
     }
 
-    // Fallback: probe live nshd over QUIC/H2 to discover fingerprint if file wasn't ready yet.
-    if remote_fp.is_none()
-        && systemd_active
-        && let Ok(ip) = resolve_host_ip(&spec.host).await
-    {
+    if !systemd_active {
+        bail!(
+            "nshd.service did not report active on {host}; stderr:\n{}",
+            String::from_utf8_lossy(&setup_out.stderr).trim()
+        );
+    }
+
+    // 6. Verify `nshd` is ACTUALLY answering before reporting success!
+    //    First attempt direct external probe on 4433/4434.
+    let external_fp = if let Ok(ip) = resolve_host_ip(&spec.host).await {
         let q = SocketAddr::new(ip, DEFAULT_QUIC_PORT);
         let h = SocketAddr::new(ip, DEFAULT_H2_PORT);
-        remote_fp =
-            probe_nshd_fingerprint(q, h, &spec.server_name, Duration::from_millis(1500)).await;
-    }
+        probe_nshd_fingerprint(q, h, &spec.server_name, Duration::from_millis(2000)).await
+    } else {
+        None
+    };
+
+    let externally_reachable = if let Some(probed_fp) = external_fp {
+        if remote_fp.is_none() {
+            remote_fp = Some(probed_fp);
+        }
+        true
+    } else {
+        // External 4433/4434 did not answer — run an on-box loopback check over SSH!
+        let loopback_script = build_loopback_verify_script(system_mode);
+        let loopback_out = Command::new("ssh")
+            .args(&base_args)
+            .arg("--")
+            .arg(&spec.host)
+            .arg(&loopback_script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("verify nshd is answering on remote loopback over ssh")?;
+
+        if !loopback_out.status.success() {
+            bail!(
+                "nshd on {host} is not answering on 4433/4434 (external probe failed and loopback verification exited {:?}):\n{}",
+                loopback_out.status.code(),
+                String::from_utf8_lossy(&loopback_out.stderr).trim()
+            );
+        }
+
+        let loopback_stdout = String::from_utf8_lossy(&loopback_out.stdout);
+        let mut loopback_ok = false;
+        for line in loopback_stdout.lines() {
+            if let Some(v) = line.strip_prefix("LOOPBACK_OK=") {
+                loopback_ok = v.trim() == "1";
+            } else if remote_fp.is_none()
+                && let Some(v) = line.strip_prefix("HOST_FP=")
+            {
+                let trimmed = v.trim();
+                if trimmed.starts_with(FINGERPRINT_PREFIX) {
+                    remote_fp = Some(trimmed.to_owned());
+                }
+            }
+        }
+
+        if !loopback_ok {
+            bail!(
+                "nshd on {host} did not pass loopback health verification:\n{}",
+                String::from_utf8_lossy(&loopback_out.stderr).trim()
+            );
+        }
+
+        false
+    };
 
     let fp_summary = match remote_fp {
         Some(ref fp) => {
@@ -1075,18 +1397,23 @@ pub async fn install_remote_server(
     } else {
         "~/.local/bin/nshd"
     };
-    let service_line = if systemd_active {
-        "systemd user unit active (~/.config/systemd/user/nshd.service)".to_owned()
-    } else {
-        format!(
-            "systemd user bus inactive — start manually: nohup {installed_bin} \
-             --quic-listen 0.0.0.0:4433 --h2-listen 0.0.0.0:4434 \
-             --authorized-keys ~/.ssh/authorized_keys --audit-log ~/.nsh/audit.jsonl >/dev/null 2>&1 &"
-        )
-    };
 
-    println!("Installed nshd on {host} ({installed_bin})");
-    println!("Service:  {service_line}");
+    println!(
+        "Installed nshd on {host} ({installed_bin}) [{remote_os}/{remote_arch} via {}]",
+        resolved.source_description
+    );
+    if externally_reachable {
+        println!(
+            "Service:  systemd user unit active and answering directly on {host}:4433/4434"
+        );
+    } else {
+        println!(
+            "Service:  systemd user unit active and healthy on loopback (127.0.0.1:4433/4434)"
+        );
+        println!(
+            "Firewall: external ports 4433/4434 did not answer — allow UDP 4433 & TCP 4434 for direct 1-RTT connections"
+        );
+    }
     println!("Host FP:  {fp_summary}");
     println!("Next time just run: nsh {host}");
     Ok(())
@@ -1096,32 +1423,18 @@ pub async fn install_remote_server(
 async fn upload_verified_binary_over_ssh(
     base_args: &[String],
     host: &str,
-    local_path: &Path,
-    expected_blake3_hex: &str,
-    expected_size: u64,
+    bytes: &[u8],
+    expected_sha256_hex: &str,
     dest_dir: &str,
     binary_name: &str,
     use_sudo: bool,
 ) -> Result<()> {
-    let expected_hex = expected_blake3_hex.to_ascii_lowercase();
-    let sudo_prefix = if use_sudo { "sudo " } else { "" };
-    let install_cmd = format!(
-        "sh -c '\
-        set -e; \
-        TMP=\"/tmp/.{binary_name}.upload.$$\"; \
-        trap \"rm -f \\\"$TMP\\\"\" EXIT INT TERM; \
-        head -c {expected_size} > \"$TMP\"; \
-        ACTUAL_SZ=$(wc -c < \"$TMP\" | tr -d \" \"); \
-        if [ \"$ACTUAL_SZ\" != \"{expected_size}\" ]; then exit 21; fi; \
-        if command -v b3sum >/dev/null 2>&1; then \
-            ACTUAL_HASH=$(b3sum --no-names \"$TMP\" 2>/dev/null || b3sum \"$TMP\" | awk \"{{print \\$1}}\"); \
-            if [ \"$ACTUAL_HASH\" != \"{expected_hex}\" ]; then exit 22; fi; \
-        fi; \
-        chmod 755 \"$TMP\"; \
-        {sudo_prefix}mkdir -p \"{dest_dir}\"; \
-        {sudo_prefix}mv -f \"$TMP\" \"{dest_dir}/{binary_name}\"; \
-        trap - EXIT INT TERM\
-        '"
+    let install_cmd = build_verified_upload_command(
+        bytes.len() as u64,
+        expected_sha256_hex,
+        dest_dir,
+        binary_name,
+        use_sudo,
     );
 
     let mut child = Command::new("ssh")
@@ -1136,10 +1449,8 @@ async fn upload_verified_binary_over_ssh(
         .with_context(|| format!("spawn ssh upload for {binary_name}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let mut file = tokio::fs::File::open(local_path)
-            .await
-            .with_context(|| format!("open {}", local_path.display()))?;
-        tokio::io::copy(&mut file, &mut stdin)
+        stdin
+            .write_all(bytes)
             .await
             .with_context(|| format!("stream {binary_name} bytes over ssh"))?;
         let _ = stdin.shutdown().await;
@@ -1150,11 +1461,14 @@ async fn upload_verified_binary_over_ssh(
         .await
         .with_context(|| format!("wait for {binary_name} upload"))?;
     if !out.status.success() {
-        bail!(
-            "remote upload of {binary_name} failed (status={:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let code = out.status.code();
+        let detail = match code {
+            Some(21) => "remote byte-length mismatch after upload".to_owned(),
+            Some(22) => "remote SHA-256 verification failed after upload".to_owned(),
+            Some(23) => "remote host lacks sha256sum/shasum/openssl for SHA-256 verification".to_owned(),
+            _ => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        };
+        bail!("remote upload of {binary_name} failed (status={code:?}): {detail}");
     }
     Ok(())
 }
@@ -1565,5 +1879,179 @@ mod tests {
             }
             AutoConnectOutcome::Connected(_) => panic!("expected FallbackLegacySsh"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_script_enforces_mandatory_sha256_in_real_sh() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::process::{Command as StdCommand, Stdio as StdStdio};
+
+        let dir = temp_dir("upload-sha256");
+        let dest_dir = dir.join("bin");
+        let dest_dir_str = dest_dir.to_string_lossy().into_owned();
+
+        let payload = b"#!/bin/sh\necho verified-nshd-v1\n";
+        let expected_sha256 = crate::updater::sha256_hex(payload);
+
+        let upload_cmd = build_verified_upload_command(
+            payload.len() as u64,
+            &expected_sha256,
+            &dest_dir_str,
+            "nshd",
+            false,
+        );
+
+        // 1. Valid bytes -> installs atomically with mode 0755.
+        let mut child = StdCommand::new("sh")
+            .arg("-c")
+            .arg(&upload_cmd)
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
+            .spawn()
+            .expect("spawn sh for valid upload");
+        child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "valid upload failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let installed = dest_dir.join("nshd");
+        assert_eq!(fs::read(&installed).unwrap(), payload);
+        assert_eq!(fs::metadata(&installed).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // 2. Tampered bytes (same byte length, 1 byte flipped!) -> MUST reject with exit 22
+        //    and MUST NOT overwrite the previously installed valid binary!
+        let mut tampered = payload.to_vec();
+        tampered[5] ^= 0xFF;
+        let mut child_bad = StdCommand::new("sh")
+            .arg("-c")
+            .arg(&upload_cmd)
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
+            .spawn()
+            .expect("spawn sh for tampered upload");
+        child_bad.stdin.as_mut().unwrap().write_all(&tampered).unwrap();
+        let out_bad = child_bad.wait_with_output().unwrap();
+        assert_eq!(
+            out_bad.status.code(),
+            Some(22),
+            "tampered bytes must exit 22 (SHA-256 mismatch), got {:?}, stderr={}",
+            out_bad.status.code(),
+            String::from_utf8_lossy(&out_bad.stderr)
+        );
+        assert_eq!(
+            fs::read(&installed).unwrap(),
+            payload,
+            "tampered upload must not overwrite existing binary"
+        );
+
+        // 3. Truncated bytes -> MUST reject with exit 21 (byte-length mismatch).
+        let mut child_short = StdCommand::new("sh")
+            .arg("-c")
+            .arg(&upload_cmd)
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
+            .spawn()
+            .expect("spawn sh for truncated upload");
+        child_short
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&payload[..5])
+            .unwrap();
+        let out_short = child_short.wait_with_output().unwrap();
+        assert_eq!(out_short.status.code(), Some(21));
+
+        // 4. Missing sha256sum/shasum/openssl -> MUST fail closed with exit 23!
+        let minimal_bin = dir.join("minimal-bin");
+        fs::create_dir_all(&minimal_bin).unwrap();
+        for tool in ["sh", "mkdir", "head", "wc", "tr", "rm", "chmod", "mv", "awk"] {
+            if let Ok(path_out) = StdCommand::new("sh")
+                .arg("-c")
+                .arg(format!("command -v {tool}"))
+                .output()
+                && path_out.status.success()
+            {
+                let p = String::from_utf8_lossy(&path_out.stdout).trim().to_owned();
+                if !p.is_empty() && Path::new(&p).exists() {
+                    let _ = symlink(&p, minimal_bin.join(tool));
+                }
+            }
+        }
+        let mut child_no_sha = StdCommand::new("/bin/sh")
+            .arg("-c")
+            .arg(&upload_cmd)
+            .env("PATH", &minimal_bin)
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
+            .spawn()
+            .expect("spawn sh without sha256 tools");
+        child_no_sha
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload)
+            .unwrap();
+        let out_no_sha = child_no_sha.wait_with_output().unwrap();
+        assert_eq!(
+            out_no_sha.status.code(),
+            Some(23),
+            "missing SHA-256 tools must fail closed with exit 23, got {:?}, stderr={}",
+            out_no_sha.status.code(),
+            String::from_utf8_lossy(&out_no_sha.stderr)
+        );
+
+        // Verify zero leftover staging temp files in dest_dir.
+        let leftovers: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".upload."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_systemd_script_restarts_checks_active_and_never_swallows_errors() {
+        let user_script = build_install_systemd_script(false);
+        assert!(user_script.contains("ExecStart=%h/.local/bin/nshd"));
+        assert!(user_script.contains("KillMode=process"));
+        assert!(
+            user_script.contains(
+                "systemctl --user daemon-reload && systemctl --user enable nshd.service && systemctl --user restart nshd.service"
+            ),
+            "systemd script must daemon-reload, enable, and always restart on repeat install"
+        );
+        assert!(
+            !user_script.contains("enable --now"),
+            "must not use `enable --now` (which does not restart an already-running old binary)"
+        );
+        assert!(
+            !user_script.contains("systemctl --user daemon-reload >/dev/null"),
+            "must never swallow systemctl stderr"
+        );
+        assert!(
+            !user_script.contains("systemctl --user restart nshd.service >/dev/null"),
+            "must never swallow systemctl restart stderr"
+        );
+        assert!(user_script.contains("systemctl --user is-active --quiet nshd.service"));
+        assert!(user_script.contains("systemctl --user status nshd.service"));
+        assert!(user_script.contains("journalctl --user -u nshd.service -n 20 --no-pager"));
+
+        let sys_script = build_install_systemd_script(true);
+        assert!(sys_script.contains("ExecStart=/usr/local/bin/nshd"));
+
+        let loopback_script = build_loopback_verify_script(false);
+        assert!(loopback_script.contains("doctor --json 127.0.0.1:4433,4434"));
+        assert!(loopback_script.contains("systemctl --user is-active --quiet nshd.service"));
+        assert!(loopback_script.contains("journalctl --user -u nshd.service -n 20 --no-pager"));
     }
 }

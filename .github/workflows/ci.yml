@@ -9,8 +9,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    name: Clippy, Unit Tests & 11-Target Adversarial Judge
+  linux-check-and-judge:
+    name: Linux — Clippy, Unit Tests & 11-Target Adversarial Judge
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,3 +32,37 @@ jobs:
 
       - name: Independent Adversarial Judge (11 Hard Targets)
         run: cargo test --release -p nsh-cli --test adversarial_judge -- --nocapture --test-threads=1
+
+  macos-check:
+    name: macOS (Apple Silicon) — Clippy, Unit Tests & Release Build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit & E2E Tests
+        run: cargo test --workspace --lib --bins
+
+      - name: Release Build
+        run: cargo build --release --workspace
+
+      - name: Verify install.sh under macOS bash 3.2 (mock release)
+        run: |
+          MOCK_DIR="$(mktemp -d)"
+          TEST_HOME="$(mktemp -d)"
+          cp target/release/nsh "$MOCK_DIR/nsh-macos-aarch64"
+          cp target/release/nshd "$MOCK_DIR/nshd-macos-aarch64"
+          (cd "$MOCK_DIR" && shasum -a 256 nsh-macos-aarch64 nshd-macos-aarch64 > SHA256SUMS)
+          HOME="$TEST_HOME" NSH_RELEASE_BASE_URL="file://${MOCK_DIR}" bash < install.sh
+          test -x "$TEST_HOME/.local/bin/nsh"
+          test -x "$TEST_HOME/.local/bin/nshd"
+          "$TEST_HOME/.local/bin/nsh" --version
+          rm -rf "$MOCK_DIR" "$TEST_HOME"

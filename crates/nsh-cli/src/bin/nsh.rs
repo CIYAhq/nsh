@@ -183,6 +183,9 @@ enum NshSubcommand {
         /// Path to local static `nshd` binary to upload.
         #[arg(long)]
         binary: Option<PathBuf>,
+        /// Base URL serving `nsh-<os>-<arch>`, `nshd-<os>-<arch>`, and `BLAKE3SUMS` (overrides `NSH_UPDATE_URL`).
+        #[arg(long)]
+        from_url: Option<String>,
         /// Install system-wide into `/usr/local/bin` (uses `sudo` on remote host).
         #[arg(long)]
         system: bool,
@@ -758,10 +761,18 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
         NshSubcommand::InstallServer {
             ssh_config,
             binary,
+            from_url,
             system,
             host,
         } => {
-            install_remote_server(&host, ssh_config.as_deref(), binary.as_deref(), system).await?;
+            install_remote_server(
+                &host,
+                ssh_config.as_deref(),
+                binary.as_deref(),
+                from_url.as_deref(),
+                system,
+            )
+            .await?;
             Ok(0)
         }
         NshSubcommand::Update {
@@ -1100,6 +1111,7 @@ async fn handle_update(args: UpdateCliArgs) -> Result<i32> {
         dry_run: args.dry_run,
         concurrency: args.concurrency.max(1),
         binary_dir: local_bin_dir,
+        from_url: args.from_url,
     };
 
     let reports = update_fleet(&targets, &remote_opts).await?;

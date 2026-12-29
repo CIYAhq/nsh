@@ -242,22 +242,25 @@ impl NshdHandle {
             None => None,
         };
 
-        let authorized_keys = match auth_opts.authorized_keys {
-            Some(ref path) => {
-                let keys = crate::auth::load_authorized_keys_file(path)?;
+        let authorized_keys_path = match auth_opts.authorized_keys {
+            Some(path) => {
+                let keys = crate::auth::load_authorized_keys_file(&path)?;
                 if keys.is_empty() && auth_token.is_none() {
                     bail!(
-                        "authorized_keys file {} contains no valid ssh-ed25519 public keys",
+                        "authorized_keys file {} contains no valid unrestricted ssh-ed25519 public keys",
                         path.display()
                     );
                 }
-                keys
+                Some(path)
             }
-            None => Vec::new(),
+            None => None,
         };
 
-        let auth_hook =
-            crate::auth::build_auth_hook(auth_token, authorized_keys, fingerprint.clone());
+        let auth_hook = crate::auth::build_auth_hook_live(
+            auth_token,
+            authorized_keys_path,
+            fingerprint.clone(),
+        );
 
         let shared = Arc::new(SharedServerState::new(&identity, config.audit_log.clone())?);
         let server = Arc::new(

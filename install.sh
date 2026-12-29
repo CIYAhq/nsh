@@ -25,6 +25,14 @@ SYSTEM_INSTALL=0
 SERVER_SETUP=0
 REBUILD=0
 UNINSTALL=0
+TMP_STAGE=""
+
+cleanup_tmp_stage() {
+    if [ -n "${TMP_STAGE:-}" ] && [ -d "$TMP_STAGE" ]; then
+        rm -rf "$TMP_STAGE"
+    fi
+}
+trap cleanup_tmp_stage EXIT
 
 # Colors (only when stdout is a TTY)
 if [ -t 1 ]; then
@@ -455,17 +463,16 @@ main() {
         bin_dir="${HOME}/.local/bin"
     fi
 
-    local src_nsh src_nshd tmp_stage=""
+    local src_nsh src_nshd
     if [ "$LOCAL_CHECKOUT" -eq 1 ]; then
         build_if_needed
         src_nsh="${SCRIPT_DIR}/target/release/nsh"
         src_nshd="${SCRIPT_DIR}/target/release/nshd"
     else
-        tmp_stage="$(mktemp -d)"
-        trap 'rm -rf "$tmp_stage"' EXIT
-        download_prebuilt_binaries "$tmp_stage"
-        src_nsh="${tmp_stage}/nsh"
-        src_nshd="${tmp_stage}/nshd"
+        TMP_STAGE="$(mktemp -d)"
+        download_prebuilt_binaries "$TMP_STAGE"
+        src_nsh="${TMP_STAGE}/nsh"
+        src_nshd="${TMP_STAGE}/nshd"
     fi
 
     info "Installing nsh and nshd into ${bin_dir}..."
