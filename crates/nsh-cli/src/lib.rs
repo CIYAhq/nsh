@@ -10,6 +10,7 @@ pub mod agent;
 pub mod auth;
 pub mod auto_connect;
 pub mod client;
+pub mod file_sync;
 pub mod rpc_wire;
 pub mod server;
 pub mod updater;

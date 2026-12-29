@@ -3,18 +3,19 @@
 //! Supports live mid-session mutation of latency, jitter, packet loss, 100% blackhole,
 //! bandwidth policing (e.g., 10 kbps UDP grayhole), and NAT/CGNAT client port rebinding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
+use bytes::{Bytes, BytesMut};
 use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Mutex;
 
 use crate::error::Result;
+use crate::quic::bind_tuned_udp_socket;
 
 /// Mutable live network impairment parameters shared via `Arc<std::sync::RwLock<ImpairmentConfig>>`.
 #[derive(Debug, Clone)]
@@ -170,8 +171,20 @@ fn loopback_for(upstream: SocketAddr) -> SocketAddr {
     }
 }
 
+#[inline]
+fn enqueue_delayed<T>(queue: &mut VecDeque<(Instant, Bytes, T)>, due: Instant, pkt: Bytes, target: T) {
+    if queue.back().is_none_or(|(last_due, _, _)| due >= *last_due) {
+        queue.push_back((due, pkt, target));
+    } else {
+        let pos = queue.partition_point(|(d, _, _)| *d <= due);
+        queue.insert(pos, (due, pkt, target));
+    }
+}
+
 struct ClientUdpSession {
     upstream_sock: Arc<UdpSocket>,
+    c2s_tx: tokio::sync::mpsc::UnboundedSender<(Instant, Bytes)>,
+    c2s_abort: tokio::task::AbortHandle,
     reader_abort: tokio::task::AbortHandle,
     rebind_latched: bool,
 }
@@ -191,12 +204,12 @@ impl UdpImpairmentProxy {
         upstream_addr: SocketAddr,
         config: Arc<StdRwLock<ImpairmentConfig>>,
     ) -> Result<Self> {
-        let frontend = Arc::new(UdpSocket::bind(loopback_for(upstream_addr)).await?);
+        let frontend_std = bind_tuned_udp_socket(loopback_for(upstream_addr), false)?;
+        let frontend = Arc::new(UdpSocket::from_std(frontend_std)?);
         let local_addr = frontend.local_addr()?;
         let stats = Arc::new(AtomicStats::default());
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let c2s_policer = Arc::new(StdMutex::new(BandwidthPolicer::new()));
         let s2c_policer = Arc::new(StdMutex::new(BandwidthPolicer::new()));
 
         let task_frontend = Arc::clone(&frontend);
@@ -205,120 +218,138 @@ impl UdpImpairmentProxy {
         let task_shutdown = Arc::clone(&shutdown);
 
         let handle = tokio::spawn(async move {
-            let sessions: Arc<Mutex<HashMap<SocketAddr, ClientUdpSession>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let mut buf = vec![0u8; 65_536];
+            let mut sessions: HashMap<SocketAddr, ClientUdpSession> = HashMap::new();
+            let mut c2s_policer = BandwidthPolicer::new();
+            let mut rx_buf = BytesMut::with_capacity(2 * 1024 * 1024);
+            let mut drained: Vec<(Bytes, SocketAddr)> = Vec::with_capacity(512);
 
             while !task_shutdown.load(Ordering::Relaxed) {
-                let Ok((n, client_addr)) = task_frontend.recv_from(&mut buf).await else {
-                    break;
-                };
-                let pkt = buf[..n].to_vec();
-
-                let cfg = task_cfg.read().expect("impairment config poisoned").clone();
-
-                if cfg.blackhole || should_drop_random(cfg.loss_rate) {
-                    task_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                    task_stats
-                        .bytes_dropped
-                        .fetch_add(n as u64, Ordering::Relaxed);
-                    continue;
+                if rx_buf.capacity() - rx_buf.len() < 65_536 {
+                    rx_buf = BytesMut::with_capacity(2 * 1024 * 1024);
                 }
 
-                let policer_delay = {
-                    let mut p = c2s_policer.lock().expect("policer lock poisoned");
-                    p.admit(n, cfg.bandwidth_bps)
-                };
-                let Some(bw_delay_ms) = policer_delay else {
-                    task_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                    task_stats
-                        .bytes_dropped
-                        .fetch_add(n as u64, Ordering::Relaxed);
-                    continue;
-                };
-
-                // Look up or create per-client upstream socket (supporting NAT port rebinding).
-                let upstream_sock = {
-                    let mut map = sessions.lock().await;
-                    let needs_rebind = map
-                        .get(&client_addr)
-                        .is_some_and(|s| cfg.rebind_client_port && !s.rebind_latched);
-
-                    if needs_rebind {
-                        if let Some(old) = map.remove(&client_addr) {
-                            old.reader_abort.abort();
-                        }
-                        task_stats.port_rebinds.fetch_add(1, Ordering::Relaxed);
-                    } else if !cfg.rebind_client_port
-                        && let Some(s) = map.get_mut(&client_addr)
-                    {
-                        s.rebind_latched = false;
+                // Dedicated non-blocking frontend reader: first drains all immediately-ready
+                // datagrams out of the kernel UDP socket into `drained` before taking any lock
+                // or doing per-packet HashMap/channel work, preventing 208 KiB SO_RCVBUF drops
+                // when multiple parallel QUIC connections burst simultaneously.
+                drained.clear();
+                match task_frontend.recv_buf_from(&mut rx_buf).await {
+                    Ok((n, client_addr)) => {
+                        drained.push((rx_buf.split_to(n).freeze(), client_addr));
                     }
+                    Err(_) => break,
+                }
+                while drained.len() < 512 {
+                    if rx_buf.capacity() - rx_buf.len() < 65_536 {
+                        rx_buf = BytesMut::with_capacity(2 * 1024 * 1024);
+                    }
+                    match task_frontend.try_recv_buf_from(&mut rx_buf) {
+                        Ok((n, addr)) => drained.push((rx_buf.split_to(n).freeze(), addr)),
+                        Err(_) => break,
+                    }
+                }
 
-                    if let Some(existing) = map.get(&client_addr) {
-                        Arc::clone(&existing.upstream_sock)
+                let cfg = task_cfg.read().expect("impairment config poisoned").clone();
+                let batch_now = Instant::now();
+
+                for (pkt, client_addr) in drained.drain(..) {
+                    let n = pkt.len();
+
+                    if cfg.blackhole || should_drop_random(cfg.loss_rate) {
+                        task_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                        task_stats
+                            .bytes_dropped
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                    } else if let Some(bw_delay_ms) = c2s_policer.admit(n, cfg.bandwidth_bps) {
+                        // Look up or create per-client upstream socket (supporting NAT port rebinding).
+                        let needs_rebind = sessions
+                            .get(&client_addr)
+                            .is_some_and(|s| cfg.rebind_client_port && !s.rebind_latched);
+
+                        if needs_rebind {
+                            if let Some(old) = sessions.remove(&client_addr) {
+                                old.c2s_abort.abort();
+                                old.reader_abort.abort();
+                            }
+                            task_stats.port_rebinds.fetch_add(1, Ordering::Relaxed);
+                        } else if !cfg.rebind_client_port
+                            && let Some(s) = sessions.get_mut(&client_addr)
+                        {
+                            s.rebind_latched = false;
+                        }
+
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            sessions.entry(client_addr)
+                        {
+                            let created = bind_tuned_udp_socket(loopback_for(upstream_addr), false)
+                                .and_then(UdpSocket::from_std);
+                            if let Ok(sock) = created
+                                && sock.connect(upstream_addr).await.is_ok()
+                            {
+                                let sock = Arc::new(sock);
+                                let (c2s_tx, c2s_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<(Instant, Bytes)>();
+                                let c2s_abort = spawn_udp_c2s_flusher(
+                                    Arc::clone(&sock),
+                                    c2s_rx,
+                                    Arc::clone(&task_cfg),
+                                    Arc::clone(&task_stats),
+                                    Arc::clone(&task_shutdown),
+                                );
+                                let reader_abort = spawn_udp_upstream_reader(
+                                    Arc::clone(&sock),
+                                    Arc::clone(&task_frontend),
+                                    client_addr,
+                                    Arc::clone(&task_cfg),
+                                    Arc::clone(&task_stats),
+                                    Arc::clone(&s2c_policer),
+                                    Arc::clone(&task_shutdown),
+                                );
+                                entry.insert(ClientUdpSession {
+                                    upstream_sock: sock,
+                                    c2s_tx,
+                                    c2s_abort,
+                                    reader_abort,
+                                    rebind_latched: cfg.rebind_client_port,
+                                });
+                            }
+                        }
+
+                        if let Some(sess) = sessions.get(&client_addr) {
+                            let total_delay_ms = sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms)
+                                .saturating_add(bw_delay_ms);
+
+                            if total_delay_ms > 0 {
+                                task_stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
+                                let due = batch_now + Duration::from_millis(total_delay_ms);
+                                let _ = sess.c2s_tx.send((due, pkt));
+                            } else {
+                                let sent = match sess.upstream_sock.try_send(&pkt) {
+                                    Ok(_) => true,
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        sess.upstream_sock.send(&pkt).await.is_ok()
+                                    }
+                                    Err(_) => false,
+                                };
+                                if sent {
+                                    task_stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+                                    task_stats
+                                        .bytes_forwarded
+                                        .fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
                     } else {
-                        let Ok(sock) = UdpSocket::bind(loopback_for(upstream_addr)).await else {
-                            continue;
-                        };
-                        if sock.connect(upstream_addr).await.is_err() {
-                            continue;
-                        }
-                        let sock = Arc::new(sock);
-                        let reader_abort = spawn_udp_upstream_reader(
-                            Arc::clone(&sock),
-                            Arc::clone(&task_frontend),
-                            client_addr,
-                            Arc::clone(&task_cfg),
-                            Arc::clone(&task_stats),
-                            Arc::clone(&s2c_policer),
-                            Arc::clone(&task_shutdown),
-                        );
-                        map.insert(
-                            client_addr,
-                            ClientUdpSession {
-                                upstream_sock: Arc::clone(&sock),
-                                reader_abort,
-                                rebind_latched: cfg.rebind_client_port,
-                            },
-                        );
-                        sock
+                        task_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                        task_stats
+                            .bytes_dropped
+                            .fetch_add(n as u64, Ordering::Relaxed);
                     }
-                };
-
-                let total_delay_ms =
-                    sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms).saturating_add(bw_delay_ms);
-
-                if total_delay_ms > 0 {
-                    task_stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
-                    let stats_c = Arc::clone(&task_stats);
-                    let cfg_c = Arc::clone(&task_cfg);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(total_delay_ms)).await;
-                        if cfg_c.read().expect("config lock").blackhole {
-                            stats_c.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                            stats_c
-                                .bytes_dropped
-                                .fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                            return;
-                        }
-                        if upstream_sock.send(&pkt).await.is_ok() {
-                            stats_c.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-                            stats_c
-                                .bytes_forwarded
-                                .fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                        }
-                    });
-                } else if upstream_sock.send(&pkt).await.is_ok() {
-                    task_stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-                    task_stats
-                        .bytes_forwarded
-                        .fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
 
-            let map = sessions.lock().await;
-            for sess in map.values() {
+            for sess in sessions.values() {
+                sess.c2s_abort.abort();
                 sess.reader_abort.abort();
             }
         });
@@ -368,6 +399,104 @@ impl Drop for UdpImpairmentProxy {
     }
 }
 
+fn spawn_udp_c2s_flusher(
+    upstream_sock: Arc<UdpSocket>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<(Instant, Bytes)>,
+    config: Arc<StdRwLock<ImpairmentConfig>>,
+    stats: Arc<AtomicStats>,
+    shutdown: Arc<AtomicBool>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        let mut delay_queue: VecDeque<(Instant, Bytes, ())> = VecDeque::with_capacity(4096);
+        let sleep = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(sleep);
+        let mut armed_due: Option<Instant> = None;
+
+        const MAX_FLUSH_BURST: usize = 16;
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let mut flush_capped = false;
+            if !delay_queue.is_empty() {
+                let now = Instant::now();
+                let is_blackholed = config.read().expect("config lock").blackhole;
+                let mut flushed = 0usize;
+                while let Some((due, _, _)) = delay_queue.front() {
+                    if *due > now {
+                        break;
+                    }
+                    if flushed >= MAX_FLUSH_BURST {
+                        flush_capped = true;
+                        break;
+                    }
+                    let (_, pkt, ()) = delay_queue.pop_front().unwrap();
+                    flushed += 1;
+                    if is_blackholed {
+                        stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                        stats
+                            .bytes_dropped
+                            .fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                        continue;
+                    }
+                    let sent = match upstream_sock.try_send(&pkt) {
+                        Ok(_) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            upstream_sock.send(&pkt).await.is_ok()
+                        }
+                        Err(_) => false,
+                    };
+                    if sent {
+                        stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+                        stats
+                            .bytes_forwarded
+                            .fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            // Drain any already-queued packets from the frontend reader channel.
+            let mut drained = 0usize;
+            while drained < 256 {
+                match rx.try_recv() {
+                    Ok((due, pkt)) => {
+                        enqueue_delayed(&mut delay_queue, due, pkt, ());
+                        drained += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if flush_capped {
+                tokio::task::yield_now().await;
+                continue;
+            }
+
+            let next_due = delay_queue.front().map(|(due, _, _)| *due);
+            if next_due != armed_due {
+                if let Some(due) = next_due {
+                    sleep.as_mut().reset(tokio::time::Instant::from_std(due));
+                }
+                armed_due = next_due;
+            }
+
+            tokio::select! {
+                biased;
+                _ = &mut sleep, if armed_due.is_some() => {
+                    armed_due = None;
+                }
+                maybe_item = rx.recv() => {
+                    match maybe_item {
+                        Some((due, pkt)) => {
+                            enqueue_delayed(&mut delay_queue, due, pkt, ());
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    })
+    .abort_handle()
+}
+
 fn spawn_udp_upstream_reader(
     upstream_sock: Arc<UdpSocket>,
     frontend: Arc<UdpSocket>,
@@ -378,57 +507,156 @@ fn spawn_udp_upstream_reader(
     shutdown: Arc<AtomicBool>,
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 65_536];
+        let mut delay_queue: VecDeque<(Instant, Bytes, SocketAddr)> =
+            VecDeque::with_capacity(8192);
+        let mut rx_buf = BytesMut::with_capacity(512 * 1024);
+
+        let sleep = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(sleep);
+        let mut armed_due: Option<Instant> = None;
+
+        const MAX_FLUSH_BURST: usize = 24;
+
         while !shutdown.load(Ordering::Relaxed) {
-            let Ok(n) = upstream_sock.recv(&mut buf).await else {
-                break;
-            };
-            let pkt = buf[..n].to_vec();
-            let cfg = config.read().expect("config poisoned").clone();
-
-            if cfg.blackhole || should_drop_random(cfg.loss_rate) {
-                stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                stats.bytes_dropped.fetch_add(n as u64, Ordering::Relaxed);
-                continue;
-            }
-
-            let bw_delay = {
-                let mut p = policer.lock().expect("policer lock");
-                p.admit(n, cfg.bandwidth_bps)
-            };
-            let Some(bw_delay_ms) = bw_delay else {
-                stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                stats.bytes_dropped.fetch_add(n as u64, Ordering::Relaxed);
-                continue;
-            };
-
-            let total_delay_ms =
-                sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms).saturating_add(bw_delay_ms);
-
-            if total_delay_ms > 0 {
-                stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
-                let frontend_c = Arc::clone(&frontend);
-                let stats_c = Arc::clone(&stats);
-                let cfg_c = Arc::clone(&config);
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(total_delay_ms)).await;
-                    if cfg_c.read().expect("config lock").blackhole {
-                        stats_c.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                        stats_c
+            // 1. Flush due s2c packets in bounded bursts so we never overflow a default-sized
+            //    208 KiB UDP SO_RCVBUF with timer-coalesced microbursts.
+            let mut flush_capped = false;
+            if !delay_queue.is_empty() {
+                let now = Instant::now();
+                let is_blackholed = config.read().expect("config lock").blackhole;
+                let mut flushed = 0usize;
+                while let Some((due, _, _)) = delay_queue.front() {
+                    if *due > now {
+                        break;
+                    }
+                    if flushed >= MAX_FLUSH_BURST {
+                        flush_capped = true;
+                        break;
+                    }
+                    let (_, pkt, dst) = delay_queue.pop_front().unwrap();
+                    flushed += 1;
+                    if is_blackholed {
+                        stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                        stats
                             .bytes_dropped
                             .fetch_add(pkt.len() as u64, Ordering::Relaxed);
-                        return;
+                        continue;
                     }
-                    if frontend_c.send_to(&pkt, client_addr).await.is_ok() {
-                        stats_c.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-                        stats_c
+                    let sent = match frontend.try_send_to(&pkt, dst) {
+                        Ok(_) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            frontend.send_to(&pkt, dst).await.is_ok()
+                        }
+                        Err(_) => false,
+                    };
+                    if sent {
+                        stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+                        stats
                             .bytes_forwarded
                             .fetch_add(pkt.len() as u64, Ordering::Relaxed);
                     }
-                });
-            } else if frontend.send_to(&pkt, client_addr).await.is_ok() {
-                stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-                stats.bytes_forwarded.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+
+            // 2. Arm pinned sleep only when the front deadline changes.
+            let next_due = delay_queue.front().map(|(due, _, _)| *due);
+            if next_due != armed_due {
+                if let Some(due) = next_due {
+                    sleep.as_mut().reset(tokio::time::Instant::from_std(due));
+                }
+                armed_due = next_due;
+            }
+
+            if rx_buf.capacity() - rx_buf.len() < 65_536 {
+                rx_buf = BytesMut::with_capacity(512 * 1024);
+            }
+
+            // 3. Wait for either the next due delayed packet (biased) or an incoming packet.
+            let first_pkt = if flush_capped {
+                match upstream_sock.try_recv_buf(&mut rx_buf) {
+                    Ok(n) => Some(rx_buf.split_to(n).freeze()),
+                    Err(_) => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut sleep, if armed_due.is_some() => {
+                        armed_due = None;
+                        continue;
+                    }
+                    res = upstream_sock.recv_buf(&mut rx_buf) => {
+                        match res {
+                            Ok(n) => Some(rx_buf.split_to(n).freeze()),
+                            Err(_) => break,
+                        }
+                    }
+                }
+            };
+
+            // 4. Process first_pkt + up to 31 immediately-ready packets in a tight batch.
+            let mut batch_count = 0usize;
+            let mut current = first_pkt;
+            while let Some(pkt) = current.take() {
+                let n = pkt.len();
+                let cfg = config.read().expect("config poisoned").clone();
+
+                if cfg.blackhole || should_drop_random(cfg.loss_rate) {
+                    stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                    stats.bytes_dropped.fetch_add(n as u64, Ordering::Relaxed);
+                } else {
+                    let bw_delay = if cfg.bandwidth_bps.is_some() {
+                        let mut p = policer.lock().expect("policer lock");
+                        p.admit(n, cfg.bandwidth_bps)
+                    } else {
+                        Some(0)
+                    };
+                    if let Some(bw_delay_ms) = bw_delay {
+                        let total_delay_ms = sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms)
+                            .saturating_add(bw_delay_ms);
+
+                        if total_delay_ms > 0 {
+                            stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
+                            let due = Instant::now() + Duration::from_millis(total_delay_ms);
+                            enqueue_delayed(&mut delay_queue, due, pkt, client_addr);
+                        } else {
+                            let sent = match frontend.try_send_to(&pkt, client_addr) {
+                                Ok(_) => true,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    frontend.send_to(&pkt, client_addr).await.is_ok()
+                                }
+                                Err(_) => false,
+                            };
+                            if sent {
+                                stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+                                stats
+                                    .bytes_forwarded
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                        stats.bytes_dropped.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                }
+
+                batch_count += 1;
+                if batch_count < 32 {
+                    if !flush_capped && armed_due.is_some_and(|due| Instant::now() >= due) {
+                        break;
+                    }
+                    if rx_buf.capacity() - rx_buf.len() < 65_536 {
+                        rx_buf = BytesMut::with_capacity(512 * 1024);
+                    }
+                    if let Ok(n) = upstream_sock.try_recv_buf(&mut rx_buf) {
+                        current = Some(rx_buf.split_to(n).freeze());
+                    }
+                }
+            }
+            if flush_capped {
+                tokio::task::yield_now().await;
             }
         }
     })

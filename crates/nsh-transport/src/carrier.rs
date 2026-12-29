@@ -242,6 +242,35 @@ impl CarrierConnection {
         }
     }
 
+    /// Pipelined frame send (queues into stream writer without per-frame `oneshot` wait on
+    /// QUIC and H2/TCP carriers).
+    pub async fn send_frame_pipelined(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        match self {
+            CarrierConnection::Quic(c) => c.send_frame_pipelined(frame, tier).await,
+            CarrierConnection::H2Tcp(c) => c.send_frame_pipelined(frame, tier).await,
+            CarrierConnection::Stdio(c) => c.send_frame_with_tier(frame, tier).await,
+        }
+    }
+
+    /// Returns a reference to the underlying [`QuicCarrier`] if this connection is QUIC.
+    #[inline]
+    pub fn as_quic(&self) -> Option<&QuicCarrier> {
+        match self {
+            CarrierConnection::Quic(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Returns raw `(sent_packets, lost_packets)` path counters for QUIC connections, or `(0, 0)`
+    /// for non-QUIC carriers.
+    #[inline]
+    pub fn path_packet_counts(&self) -> (u64, u64) {
+        match self {
+            CarrierConnection::Quic(c) => c.path_packet_counts(),
+            _ => (0, 0),
+        }
+    }
+
     /// Receives the next NSH L5.5 frame from this carrier.
     pub async fn recv_frame(&self) -> Result<Frame> {
         match self {

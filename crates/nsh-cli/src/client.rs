@@ -7,8 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashSet, VecDeque};
-use std::fs;
+use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -21,11 +20,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_si
 use nsh_crypto::{SUITE_DEFAULT_PQ, generate_session_id};
 use nsh_proto::{ChannelKind, Frame, PROTOCOL_VERSION, QosTier};
 use nsh_pty::{LocalPredictionEngine, PredictionTier, ShadowIndex};
-use nsh_transfer::delta::{
-    ChunkProfile, FILE_SYNC_PROTOCOL_VERSION, FileManifest, FileSyncChunk, FileSyncHello,
-    FileSyncManifest, FileSyncMessage, FileSyncNeedChunks, TransferStats, apply_chunks_with_plan,
-    compute_delta_plan, compute_manifest_with_profile, read_chunk_from_file,
-};
+use nsh_transfer::delta::{ChunkProfile, TransferStats};
 use nsh_transfer::forward::{
     ForwardSpec, Socks5Reply, bind_tcp_listener, bind_udp_socket, bind_unix_listener,
     parse_socks5_connect, write_socks5_reply,
@@ -44,7 +39,6 @@ use crate::rpc_wire::{
     ClientSessionMux, RemoteAgentBackend, ServerDoctorInfo, frame_to_shadow_delta,
     pty_state_frame_to_snapshot,
 };
-use crate::server::{append_partial_chunk, load_partial_chunks};
 
 /// Default NSH QUIC (UDP) port.
 pub const DEFAULT_QUIC_PORT: u16 = 4433;
@@ -859,31 +853,12 @@ where
 }
 
 // ============================================================================
-// 3. FastCDC + BLAKE3 Resumable Delta File Copy (`nsh cp`)
+// 3. High-Speed File Copy (`nsh cp`) — Delegated to `crate::file_sync`
 // ============================================================================
 
-async fn recv_client_filesync_msg(rx: &mut mpsc::Receiver<Frame>) -> Result<FileSyncMessage> {
-    while let Some(frame) = rx.recv().await {
-        match frame {
-            Frame::FileSyncMsg { payload, .. } => {
-                return FileSyncMessage::decode(&payload).context("decode FileSyncMessage");
-            }
-            Frame::ChannelClose {
-                exit_code, reason, ..
-            } => {
-                bail!("remote FileSync closed (code={exit_code:?}): {reason}");
-            }
-            Frame::ErrorFrame { code, message } => {
-                bail!("remote FileSync error ({code}): {message}");
-            }
-            _ => {}
-        }
-    }
-    bail!("FileSync channel ended unexpectedly")
-}
-
-/// Perform a real FastCDC + BLAKE3 delta upload (`is_upload = true`) or download
-/// (`is_upload = false`) with chunk-level resume and whole-file BLAKE3 verification.
+/// Perform a high-speed upload (`is_upload = true`) or download (`is_upload = false`)
+/// with zero-scan streaming + adaptive Zstd + parallel QUIC bulk stripes, automatic
+/// FastCDC delta sync for existing destinations, chunk/block resume, and BLAKE3 verification.
 pub async fn run_file_copy(
     mux: Arc<ClientSessionMux>,
     src: &Path,
@@ -891,228 +866,7 @@ pub async fn run_file_copy(
     is_upload: bool,
     profile: ChunkProfile,
 ) -> Result<TransferStats> {
-    profile.validate()?;
-    if is_upload {
-        run_file_upload(mux, src, dst, profile).await
-    } else {
-        run_file_download(mux, src, dst, profile).await
-    }
-}
-
-async fn run_file_upload(
-    mux: Arc<ClientSessionMux>,
-    local_src: &Path,
-    remote_dst: &Path,
-    profile: ChunkProfile,
-) -> Result<TransferStats> {
-    let manifest = compute_manifest_with_profile(local_src, profile)
-        .with_context(|| format!("compute FastCDC manifest for {}", local_src.display()))?;
-
-    let target = format!("put:{}", remote_dst.to_string_lossy());
-    let (ch_id, mut rx) = mux
-        .open_channel(ChannelKind::FileSync, QosTier::Tier5Background, target)
-        .await?;
-
-    let result = async {
-        let hello = FileSyncMessage::Hello(FileSyncHello {
-            protocol_version: FILE_SYNC_PROTOCOL_VERSION,
-            file_path: remote_dst.to_string_lossy().into_owned(),
-            file_size: manifest.file_size,
-            profile,
-        });
-        mux.send_frame(Frame::FileSyncMsg {
-            channel_id: ch_id,
-            payload: hello.encode(),
-        })
-        .await?;
-
-        let manifest_msg = FileSyncMessage::Manifest(FileSyncManifest {
-            manifest: manifest.clone(),
-        });
-        mux.send_frame(Frame::FileSyncMsg {
-            channel_id: ch_id,
-            payload: manifest_msg.encode(),
-        })
-        .await?;
-
-        let need = match recv_client_filesync_msg(&mut rx).await? {
-            FileSyncMessage::NeedChunks(n) => n,
-            other => bail!("expected NeedChunks from server, got {other:?}"),
-        };
-
-        for &idx in &need.missing_chunks {
-            let meta = manifest
-                .chunks
-                .get(idx as usize)
-                .ok_or_else(|| anyhow!("server requested out-of-bounds chunk {idx}"))?;
-            let data = read_chunk_from_file(local_src, meta)?;
-            let chunk_msg = FileSyncMessage::Chunk(FileSyncChunk {
-                index: meta.index,
-                offset: meta.offset,
-                hash: meta.hash,
-                data,
-            });
-            mux.send_frame(Frame::FileSyncMsg {
-                channel_id: ch_id,
-                payload: chunk_msg.encode(),
-            })
-            .await?;
-        }
-
-        let complete = match recv_client_filesync_msg(&mut rx).await? {
-            FileSyncMessage::Complete(c) => c,
-            other => bail!("expected Complete from server, got {other:?}"),
-        };
-
-        if complete.total_hash != manifest.total_hash {
-            bail!(
-                "uploaded file BLAKE3 mismatch: local {}, remote {}",
-                hex::encode(manifest.total_hash),
-                hex::encode(complete.total_hash)
-            );
-        }
-
-        let savings_pct = if complete.total_bytes == 0 {
-            100.0
-        } else {
-            ((1.0 - (complete.bytes_transferred as f64 / complete.total_bytes as f64)) * 100.0)
-                .clamp(0.0, 100.0)
-        };
-
-        Ok(TransferStats {
-            total_bytes: complete.total_bytes,
-            bytes_transferred: complete.bytes_transferred,
-            chunks_reused: complete.chunks_reused,
-            chunks_sent: complete.chunks_sent,
-            savings_pct,
-        })
-    }
-    .await;
-
-    mux.unregister_channel(ch_id).await;
-    result
-}
-
-async fn run_file_download(
-    mux: Arc<ClientSessionMux>,
-    remote_src: &Path,
-    local_dst: &Path,
-    profile: ChunkProfile,
-) -> Result<TransferStats> {
-    let target = format!("get:{}", remote_src.to_string_lossy());
-    let (ch_id, mut rx) = mux
-        .open_channel(ChannelKind::FileSync, QosTier::Tier5Background, target)
-        .await?;
-
-    let result = async {
-        let hello = FileSyncMessage::Hello(FileSyncHello {
-            protocol_version: FILE_SYNC_PROTOCOL_VERSION,
-            file_path: remote_src.to_string_lossy().into_owned(),
-            file_size: 0,
-            profile,
-        });
-        mux.send_frame(Frame::FileSyncMsg {
-            channel_id: ch_id,
-            payload: hello.encode(),
-        })
-        .await?;
-
-        let src_manifest: FileManifest = match recv_client_filesync_msg(&mut rx).await? {
-            FileSyncMessage::Manifest(FileSyncManifest { manifest }) => manifest,
-            other => bail!("expected Manifest from server, got {other:?}"),
-        };
-
-        let existing_manifest = if local_dst.exists() {
-            compute_manifest_with_profile(local_dst, profile).ok()
-        } else {
-            None
-        };
-
-        let cache_path = local_resume_cache_path(local_dst, &src_manifest.total_hash);
-        let mut received_chunks = load_partial_chunks(&cache_path);
-        let partial_hashes: HashSet<[u8; 32]> = received_chunks.keys().copied().collect();
-
-        let plan = compute_delta_plan(&src_manifest, existing_manifest.as_ref(), &partial_hashes);
-
-        mux.send_frame(Frame::FileSyncMsg {
-            channel_id: ch_id,
-            payload: FileSyncMessage::NeedChunks(FileSyncNeedChunks {
-                missing_chunks: plan.missing_chunks.clone(),
-            })
-            .encode(),
-        })
-        .await?;
-
-        let mut remaining: HashSet<u32> = plan.missing_chunks.iter().copied().collect();
-        let mut wire_bytes: u64 = 0;
-        let mut wire_chunks: u32 = 0;
-
-        while !remaining.is_empty() {
-            match recv_client_filesync_msg(&mut rx).await? {
-                FileSyncMessage::Chunk(FileSyncChunk {
-                    index, hash, data, ..
-                }) => {
-                    let actual = *blake3::hash(&data).as_bytes();
-                    if actual != hash {
-                        bail!(
-                            "downloaded chunk {index} BLAKE3 mismatch: expected {}, got {}",
-                            hex::encode(hash),
-                            hex::encode(actual)
-                        );
-                    }
-                    append_partial_chunk(&cache_path, &hash, &data);
-                    wire_bytes += data.len() as u64;
-                    wire_chunks += 1;
-                    received_chunks.insert(hash, data);
-                    remaining.remove(&index);
-                }
-                other => bail!("expected Chunk from server, got {other:?}"),
-            }
-        }
-
-        // Consume server's Complete message (best-effort).
-        let _ = recv_client_filesync_msg(&mut rx).await;
-
-        let existing_ref = local_dst.exists().then_some(local_dst);
-        let stats = apply_chunks_with_plan(
-            local_dst,
-            existing_ref,
-            &src_manifest,
-            &plan,
-            &received_chunks,
-        )
-        .with_context(|| format!("apply downloaded chunks to {}", local_dst.display()))?;
-
-        let _ = fs::remove_file(&cache_path);
-
-        let reused_total = (src_manifest.chunks.len() as u32).saturating_sub(wire_chunks);
-        let savings_pct = if stats.total_bytes == 0 {
-            100.0
-        } else {
-            ((1.0 - (wire_bytes as f64 / stats.total_bytes as f64)) * 100.0).clamp(0.0, 100.0)
-        };
-
-        Ok(TransferStats {
-            total_bytes: stats.total_bytes,
-            bytes_transferred: wire_bytes,
-            chunks_reused: reused_total,
-            chunks_sent: wire_chunks,
-            savings_pct,
-        })
-    }
-    .await;
-
-    mux.unregister_channel(ch_id).await;
-    result
-}
-
-fn local_resume_cache_path(dst: &Path, total_hash: &[u8; 32]) -> PathBuf {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let prefix = hex::encode(&total_hash[..8]);
-    parent.join(format!(".nsh-dl-resume-{prefix}.chunks"))
+    crate::file_sync::run_file_copy(mux, src, dst, is_upload, profile).await
 }
 
 // ============================================================================

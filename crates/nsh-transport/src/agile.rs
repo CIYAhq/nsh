@@ -23,7 +23,14 @@ use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use crate::carrier::{CarrierConnection, CarrierKind, CarrierMetrics, SecretBytes32};
 use crate::error::{Result, TransportError};
 use crate::h2_capsule::{H2CapsuleClient, H2CapsuleServer};
-use crate::quic::{QuicClient, QuicServer, QuicTransportOptions};
+use crate::quic::{
+    AcceptedBulkStream, BulkStreamHeader, BulkTransferHub, IncomingQuic, QuicClient, QuicServer,
+    QuicTransportOptions,
+};
+
+const CHANNEL_ACK_COALESCE_INTERVAL: Duration = Duration::from_millis(25);
+const CHANNEL_ACK_COALESCE_BYTES: u64 = 256 * 1024;
+const BULK_THROUGHPUT_GUARD_BPS: f64 = 128.0 * 1024.0;
 
 /// Optional client authentication hook invoked on [`Frame::SessionInit`] before accepting
 /// a new L5.5 session.
@@ -98,6 +105,7 @@ struct ClientSessionData {
     migrations_to_h2: u64,
     migrations_to_quic: u64,
     reader_abort: Option<tokio::task::AbortHandle>,
+    ctrl_reader_abort: Option<tokio::task::AbortHandle>,
     dgram_abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -109,6 +117,14 @@ struct HealthTracker {
     last_tcp_rtt_ms: f64,
     probe_outcomes: VecDeque<bool>,
     degraded_strikes: u32,
+    prev_sent_packets: u64,
+    prev_lost_packets: u64,
+    prev_bytes_sent: u64,
+    prev_bytes_recv: u64,
+    prev_sample_time: Instant,
+    last_delta_loss_rate: f64,
+    last_throughput_bps: f64,
+    last_delta_bytes_recv: u64,
 }
 
 impl HealthTracker {
@@ -121,6 +137,14 @@ impl HealthTracker {
             last_tcp_rtt_ms: 20.0,
             probe_outcomes: VecDeque::with_capacity(8),
             degraded_strikes: 0,
+            prev_sent_packets: 0,
+            prev_lost_packets: 0,
+            prev_bytes_sent: 0,
+            prev_bytes_recv: 0,
+            prev_sample_time: Instant::now(),
+            last_delta_loss_rate: 0.0,
+            last_throughput_bps: 0.0,
+            last_delta_bytes_recv: 0,
         }
     }
 
@@ -130,6 +154,14 @@ impl HealthTracker {
         self.latest_rtt_ms = 0.0;
         self.probe_outcomes.clear();
         self.degraded_strikes = 0;
+        self.prev_sent_packets = 0;
+        self.prev_lost_packets = 0;
+        self.prev_bytes_sent = 0;
+        self.prev_bytes_recv = 0;
+        self.prev_sample_time = Instant::now();
+        self.last_delta_loss_rate = 0.0;
+        self.last_throughput_bps = 0.0;
+        self.last_delta_bytes_recv = 0;
     }
 
     fn record_outcome(&mut self, ok: bool) {
@@ -158,6 +190,7 @@ struct AgileClientInner {
     app_frame_tx: mpsc::Sender<Frame>,
     app_dgram_tx: mpsc::Sender<Bytes>,
     migrate_notify: Notify,
+    is_quic_active: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -219,8 +252,9 @@ impl AgileSessionClient {
             }
         }
 
-        let (app_frame_tx, app_frame_rx) = mpsc::channel::<Frame>(512);
+        let (app_frame_tx, app_frame_rx) = mpsc::channel::<Frame>(2048);
         let (app_dgram_tx, app_dgram_rx) = mpsc::channel::<Bytes>(256);
+        let is_quic = carrier.kind() == CarrierKind::Quic;
 
         let inner = Arc::new(AgileClientInner {
             config,
@@ -234,6 +268,7 @@ impl AgileSessionClient {
                 migrations_to_h2: 0,
                 migrations_to_quic: 0,
                 reader_abort: None,
+                ctrl_reader_abort: None,
                 dgram_abort: None,
             }),
             health: Mutex::new(HealthTracker::new()),
@@ -241,16 +276,16 @@ impl AgileSessionClient {
             app_frame_tx,
             app_dgram_tx,
             migrate_notify: Notify::new(),
+            is_quic_active: AtomicBool::new(is_quic),
             closed: AtomicBool::new(false),
         });
 
         {
             let mut st = inner.state.lock().await;
-            st.reader_abort = Some(spawn_client_frame_reader(
-                Arc::clone(&inner),
-                carrier.clone(),
-                0,
-            ));
+            let (data_abort, ctrl_abort) =
+                spawn_client_frame_readers(Arc::clone(&inner), carrier.clone(), 0);
+            st.reader_abort = Some(data_abort);
+            st.ctrl_reader_abort = ctrl_abort;
             st.dgram_abort = Some(spawn_client_dgram_reader(Arc::clone(&inner), carrier, 0));
         }
 
@@ -295,6 +330,67 @@ impl AgileSessionClient {
     /// Live [`CarrierMetrics`] of the currently active carrier.
     pub async fn metrics(&self) -> CarrierMetrics {
         self.inner.state.lock().await.active_carrier.metrics()
+    }
+
+    /// Returns `true` if the active carrier is QUIC and supports dedicated raw bulk streams.
+    #[inline]
+    pub fn has_quic_bulk(&self) -> bool {
+        self.inner.is_quic_active.load(Ordering::Acquire)
+    }
+
+    /// Opens a dedicated raw bidirectional QUIC bulk stream (`STREAM_TAG_BULK = 0x02`) on the
+    /// active QUIC carrier, or returns [`TransportError::InvalidState`] if not currently on QUIC.
+    pub async fn open_bulk_stream(
+        &self,
+        header: &BulkStreamHeader,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::Closed);
+        }
+        let carrier = self.inner.state.lock().await.active_carrier.clone();
+        match carrier {
+            CarrierConnection::Quic(q) => q.open_bulk_stream(header).await,
+            _ => Err(TransportError::InvalidState(
+                "bulk QUIC streams require an active QUIC carrier".into(),
+            )),
+        }
+    }
+
+    /// Opens a raw bidirectional QUIC bulk stream (`STREAM_TAG_BULK = 0x02`) using parallel
+    /// multi-connection striping:
+    /// - `header.stripe_idx == 0` uses the already-warm primary QUIC carrier (0 ms cold start).
+    /// - `header.stripe_idx > 0` establishes a dedicated parallel QUIC connection (2 s timeout)
+    ///   with its own independent CUBIC congestion window and UDP socket; on any error/timeout,
+    ///   seamlessly falls back to the primary QUIC carrier.
+    pub async fn open_parallel_bulk_stream(
+        &self,
+        header: &BulkStreamHeader,
+    ) -> Result<AcceptedBulkStream> {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::Closed);
+        }
+        if header.stripe_idx > 0 && self.has_quic_bulk() {
+            let connect_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                QuicClient::connect_bulk_stream(
+                    self.inner.config.quic_addr,
+                    &self.inner.config.server_name,
+                    self.inner.config.pinned_fp.as_deref(),
+                    header,
+                    &QuicTransportOptions::default(),
+                ),
+            )
+            .await;
+            if let Ok(Ok(stream)) = connect_res {
+                return Ok(stream);
+            }
+            tracing::debug!(
+                stripe_idx = header.stripe_idx,
+                "dedicated parallel QUIC bulk connection failed/timed out; falling back to primary carrier"
+            );
+        }
+        let (send, recv) = self.open_bulk_stream(header).await?;
+        Ok(AcceptedBulkStream::from_streams(*header, send, recv))
     }
 
     /// Opens a logical L5.5 channel and registers it in [`SessionState`].
@@ -400,6 +496,66 @@ impl AgileSessionClient {
         Ok(())
     }
 
+    /// Pipelined frame send: records `ChannelOpen`/`ChannelData` in [`SessionState`] and queues
+    /// the frame into the active carrier without per-frame `oneshot` ack waits.
+    pub async fn send_frame_pipelined(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::Closed);
+        }
+
+        let (wire_frame, carrier) = {
+            let mut st = self.inner.state.lock().await;
+            let wire = match frame {
+                Frame::ChannelOpen {
+                    channel_id,
+                    kind,
+                    qos_tier,
+                    target,
+                    resume_offset,
+                } => {
+                    let _ = st
+                        .session
+                        .open_channel(channel_id, kind, qos_tier, target.clone());
+                    let open_frame = Frame::ChannelOpen {
+                        channel_id,
+                        kind,
+                        qos_tier,
+                        target,
+                        resume_offset,
+                    };
+                    if !st
+                        .opened_channels
+                        .iter()
+                        .any(|f| f.channel_id() == Some(channel_id))
+                    {
+                        st.opened_channels.push(open_frame.clone());
+                    }
+                    open_frame
+                }
+                Frame::ChannelData {
+                    channel_id,
+                    offset: _,
+                    data,
+                } => {
+                    ensure_channel_open(&mut st.session, channel_id);
+                    let (assigned_offset, _) = st.session.record_outbound(channel_id, &data)?;
+                    Frame::ChannelData {
+                        channel_id,
+                        offset: assigned_offset,
+                        data,
+                    }
+                }
+                other => other,
+            };
+            (wire, st.active_carrier.clone())
+        };
+
+        if carrier.send_frame_pipelined(wire_frame, tier).await.is_err() {
+            self.inner.migrate_notify.notify_one();
+        }
+        Ok(())
+    }
+
     /// Receives the next deduplicated application L5.5 frame across seamless carrier swaps.
     pub async fn recv_frame(&self) -> Result<Frame> {
         let mut rx = self.app_frame_rx.lock().await;
@@ -450,6 +606,9 @@ impl AgileSessionClient {
         let active = {
             let mut st = self.inner.state.lock().await;
             if let Some(h) = st.reader_abort.take() {
+                h.abort();
+            }
+            if let Some(h) = st.ctrl_reader_abort.take() {
                 h.abort();
             }
             if let Some(h) = st.dgram_abort.take() {
@@ -559,150 +718,344 @@ fn ensure_channel_open(session: &mut SessionState, channel_id: u64) {
     }
 }
 
-fn spawn_client_frame_reader(
+/// Coalesces per-channel `ChannelAck` transmissions so at most one ACK is emitted per
+/// 25 ms or 256 KiB per channel (with a 25 ms flush timer for quiet bursts), eliminating
+/// per-frame `tokio::spawn` churn and control-stream saturation.
+struct AckCoalescer {
+    last_sent: HashMap<u64, (Instant, u64)>,
+    pending: HashMap<u64, u64>,
+}
+
+impl AckCoalescer {
+    fn new() -> Self {
+        Self {
+            last_sent: HashMap::new(),
+            pending: HashMap::new(),
+        }
+    }
+
+    async fn on_rx_offset(&mut self, carrier: &CarrierConnection, channel_id: u64, ack_offset: u64) {
+        let should_send_now = match self.last_sent.get(&channel_id) {
+            None => true,
+            Some(&(t, prev_off)) => {
+                ack_offset.saturating_sub(prev_off) >= CHANNEL_ACK_COALESCE_BYTES
+                    || t.elapsed() >= CHANNEL_ACK_COALESCE_INTERVAL
+            }
+        };
+        if should_send_now {
+            let _ = carrier
+                .send_frame_pipelined(
+                    Frame::ChannelAck {
+                        channel_id,
+                        ack_offset,
+                    },
+                    QosTier::Tier1InteractivePty,
+                )
+                .await;
+            self.last_sent.insert(channel_id, (Instant::now(), ack_offset));
+            self.pending.remove(&channel_id);
+        } else {
+            self.pending.insert(channel_id, ack_offset);
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    async fn flush_pending(&mut self, carrier: &CarrierConnection) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let drained: Vec<(u64, u64)> = self.pending.drain().collect();
+        for (channel_id, ack_offset) in drained {
+            let _ = carrier
+                .send_frame_pipelined(
+                    Frame::ChannelAck {
+                        channel_id,
+                        ack_offset,
+                    },
+                    QosTier::Tier1InteractivePty,
+                )
+                .await;
+            self.last_sent.insert(channel_id, (now, ack_offset));
+        }
+    }
+}
+
+async fn handle_client_ctrl_frame(
+    inner: &Arc<AgileClientInner>,
+    carrier: &CarrierConnection,
+    frame: Frame,
+) -> bool {
+    match frame {
+        Frame::DoctorPong { nonce, .. } => {
+            let mut h = inner.health.lock().await;
+            if let Some(sent_at) = h.pending_pings.remove(&nonce) {
+                let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                h.latest_rtt_ms = rtt_ms;
+                h.record_outcome(true);
+                carrier.record_observed_rtt_ms(rtt_ms);
+                if carrier.kind() == CarrierKind::H2Tcp {
+                    h.last_tcp_rtt_ms = rtt_ms;
+                }
+                match h.baseline_rtt_ms {
+                    None => h.baseline_rtt_ms = Some(rtt_ms.max(2.0)),
+                    Some(base) => {
+                        // Only update baseline when RTT is not spiking.
+                        if rtt_ms <= base * 2.0 {
+                            h.baseline_rtt_ms = Some(base * 0.85 + rtt_ms.max(2.0) * 0.15);
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Frame::DoctorPing {
+            nonce,
+            timestamp_us,
+        } => {
+            let _ = carrier
+                .send_frame_pipelined(
+                    Frame::DoctorPong {
+                        nonce,
+                        client_ts_us: timestamp_us,
+                        server_info_json: r#"{"role":"client"}"#.to_owned(),
+                    },
+                    QosTier::Tier0Control,
+                )
+                .await;
+            true
+        }
+        Frame::ChannelAck {
+            channel_id,
+            ack_offset,
+        } => {
+            let mut st = inner.state.lock().await;
+            let _ = st.session.acknowledge_outbound(channel_id, ack_offset);
+            true
+        }
+        Frame::CarrierDrain { .. } => false,
+        other => {
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(f)) =
+                inner.app_frame_tx.try_send(other)
+            {
+                let tx = inner.app_frame_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(f).await;
+                });
+            }
+            true
+        }
+    }
+}
+
+async fn handle_client_data_frame(
+    inner: &Arc<AgileClientInner>,
+    carrier: &CarrierConnection,
+    ack_coalescer: &mut AckCoalescer,
+    frame: Frame,
+) -> bool {
+    match frame {
+        Frame::DoctorPong { .. }
+        | Frame::DoctorPing { .. }
+        | Frame::ChannelAck { .. }
+        | Frame::CarrierDrain { .. } => handle_client_ctrl_frame(inner, carrier, frame).await,
+        Frame::ChannelOpen {
+            channel_id,
+            kind,
+            qos_tier,
+            target,
+            resume_offset,
+        } => {
+            let is_new = {
+                let mut st = inner.state.lock().await;
+                st.session
+                    .open_channel(channel_id, kind, qos_tier, target.clone())
+                    .is_ok()
+            };
+            if is_new {
+                let _ = inner
+                    .app_frame_tx
+                    .send(Frame::ChannelOpen {
+                        channel_id,
+                        kind,
+                        qos_tier,
+                        target,
+                        resume_offset,
+                    })
+                    .await;
+            }
+            true
+        }
+        Frame::ChannelData {
+            channel_id,
+            offset,
+            data,
+        } => {
+            let (deliver, ack_offset) = {
+                let mut st = inner.state.lock().await;
+                ensure_channel_open(&mut st.session, channel_id);
+                let new_bytes = st
+                    .session
+                    .record_inbound(channel_id, offset, data.len())
+                    .unwrap_or(0);
+                let ack_off = st
+                    .session
+                    .channel(channel_id)
+                    .map(|c| c.rx_offset)
+                    .unwrap_or(0);
+                if new_bytes == 0 {
+                    (None, ack_off)
+                } else {
+                    let slice = if new_bytes == data.len() {
+                        data
+                    } else {
+                        data.slice(data.len() - new_bytes..)
+                    };
+                    let deliver_offset = ack_off.saturating_sub(new_bytes as u64);
+                    (
+                        Some(Frame::ChannelData {
+                            channel_id,
+                            offset: deliver_offset,
+                            data: slice,
+                        }),
+                        ack_off,
+                    )
+                }
+            };
+
+            if let Some(frame) = deliver {
+                let _ = inner.app_frame_tx.send(frame).await;
+            }
+            ack_coalescer.on_rx_offset(carrier, channel_id, ack_offset).await;
+            true
+        }
+        other => {
+            let _ = inner.app_frame_tx.send(other).await;
+            true
+        }
+    }
+}
+
+fn spawn_client_frame_readers(
     inner: Arc<AgileClientInner>,
     carrier: CarrierConnection,
     epoch: u64,
-) -> tokio::task::AbortHandle {
-    tokio::spawn(async move {
-        loop {
-            match carrier.recv_frame().await {
-                Ok(Frame::DoctorPong { nonce, .. }) => {
-                    let mut h = inner.health.lock().await;
-                    if let Some(sent_at) = h.pending_pings.remove(&nonce) {
-                        let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
-                        h.latest_rtt_ms = rtt_ms;
-                        h.record_outcome(true);
-                        carrier.record_observed_rtt_ms(rtt_ms);
-                        if carrier.kind() == CarrierKind::H2Tcp {
-                            h.last_tcp_rtt_ms = rtt_ms;
-                        }
-                        match h.baseline_rtt_ms {
-                            None => h.baseline_rtt_ms = Some(rtt_ms.max(2.0)),
-                            Some(base) => {
-                                // Only update baseline when RTT is not spiking.
-                                if rtt_ms <= base * 2.0 {
-                                    h.baseline_rtt_ms = Some(base * 0.85 + rtt_ms.max(2.0) * 0.15);
-                                }
-                            }
+) -> (tokio::task::AbortHandle, Option<tokio::task::AbortHandle>) {
+    if let CarrierConnection::Quic(quic) = carrier.clone() {
+        // Dedicated control-stream reader task: services DoctorPing/DoctorPong/ChannelAck/CarrierDrain
+        // without EVER stalling behind `app_frame_tx.send().await` bulk backpressure.
+        let inner_ctrl = Arc::clone(&inner);
+        let carrier_ctrl = carrier.clone();
+        let quic_ctrl = quic.clone();
+        let ctrl_abort = tokio::spawn(async move {
+            loop {
+                match quic_ctrl.recv_ctrl_frame().await {
+                    Ok(frame) => {
+                        if !handle_client_ctrl_frame(&inner_ctrl, &carrier_ctrl, frame).await {
+                            break;
                         }
                     }
-                }
-                Ok(Frame::DoctorPing {
-                    nonce,
-                    timestamp_us,
-                }) => {
-                    let _ = carrier
-                        .send_frame(Frame::DoctorPong {
-                            nonce,
-                            client_ts_us: timestamp_us,
-                            server_info_json: r#"{"role":"client"}"#.to_owned(),
-                        })
-                        .await;
-                }
-                Ok(Frame::ChannelAck {
-                    channel_id,
-                    ack_offset,
-                }) => {
-                    let mut st = inner.state.lock().await;
-                    let _ = st.session.acknowledge_outbound(channel_id, ack_offset);
-                }
-                Ok(Frame::ChannelOpen {
-                    channel_id,
-                    kind,
-                    qos_tier,
-                    target,
-                    resume_offset,
-                }) => {
-                    let is_new = {
-                        let mut st = inner.state.lock().await;
-                        st.session
-                            .open_channel(channel_id, kind, qos_tier, target.clone())
-                            .is_ok()
-                    };
-                    if is_new {
-                        let _ = inner
-                            .app_frame_tx
-                            .send(Frame::ChannelOpen {
-                                channel_id,
-                                kind,
-                                qos_tier,
-                                target,
-                                resume_offset,
-                            })
-                            .await;
-                    }
-                }
-                Ok(Frame::ChannelData {
-                    channel_id,
-                    offset,
-                    data,
-                }) => {
-                    let (deliver, ack_offset) = {
-                        let mut st = inner.state.lock().await;
-                        ensure_channel_open(&mut st.session, channel_id);
-                        let new_bytes = st
-                            .session
-                            .record_inbound(channel_id, offset, data.len())
-                            .unwrap_or(0);
-                        let ack_off = st
-                            .session
-                            .channel(channel_id)
-                            .map(|c| c.rx_offset)
-                            .unwrap_or(0);
-                        if new_bytes == 0 {
-                            (None, ack_off)
-                        } else {
-                            let slice = if new_bytes == data.len() {
-                                data
-                            } else {
-                                data.slice(data.len() - new_bytes..)
-                            };
-                            let deliver_offset = ack_off.saturating_sub(new_bytes as u64);
-                            (
-                                Some(Frame::ChannelData {
-                                    channel_id,
-                                    offset: deliver_offset,
-                                    data: slice,
-                                }),
-                                ack_off,
-                            )
+                    Err(_) => {
+                        let is_active = {
+                            let st = inner_ctrl.state.lock().await;
+                            st.active_epoch == epoch
+                        };
+                        if is_active && !inner_ctrl.closed.load(Ordering::Relaxed) {
+                            inner_ctrl.migrate_notify.notify_one();
                         }
-                    };
-
-                    if let Some(frame) = deliver {
-                        let _ = inner.app_frame_tx.send(frame).await;
+                        break;
                     }
-                    let c_ack = carrier.clone();
-                    tokio::spawn(async move {
-                        let _ = c_ack
-                            .send_frame(Frame::ChannelAck {
-                                channel_id,
-                                ack_offset,
-                            })
-                            .await;
-                    });
-                }
-                Ok(Frame::CarrierDrain { .. }) => {
-                    break;
-                }
-                Ok(other) => {
-                    let _ = inner.app_frame_tx.send(other).await;
-                }
-                Err(_) => {
-                    let is_active = {
-                        let st = inner.state.lock().await;
-                        st.active_epoch == epoch
-                    };
-                    if is_active && !inner.closed.load(Ordering::Relaxed) {
-                        inner.migrate_notify.notify_one();
-                    }
-                    break;
                 }
             }
-        }
-    })
-    .abort_handle()
+        })
+        .abort_handle();
+
+        // Dedicated data-stream reader task with coalesced ChannelAck flushing.
+        let data_abort = tokio::spawn(async move {
+            let mut ack_coalescer = AckCoalescer::new();
+            loop {
+                let res = if ack_coalescer.has_pending() {
+                    tokio::select! {
+                        biased;
+                        r = quic.recv_data_frame() => r,
+                        _ = tokio::time::sleep(CHANNEL_ACK_COALESCE_INTERVAL) => {
+                            ack_coalescer.flush_pending(&carrier).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    quic.recv_data_frame().await
+                };
+
+                match res {
+                    Ok(frame) => {
+                        if !handle_client_data_frame(&inner, &carrier, &mut ack_coalescer, frame)
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let is_active = {
+                            let st = inner.state.lock().await;
+                            st.active_epoch == epoch
+                        };
+                        if is_active && !inner.closed.load(Ordering::Relaxed) {
+                            inner.migrate_notify.notify_one();
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+
+        (data_abort, Some(ctrl_abort))
+    } else {
+        let data_abort = tokio::spawn(async move {
+            let mut ack_coalescer = AckCoalescer::new();
+            loop {
+                let res = if ack_coalescer.has_pending() {
+                    tokio::select! {
+                        biased;
+                        r = carrier.recv_frame() => r,
+                        _ = tokio::time::sleep(CHANNEL_ACK_COALESCE_INTERVAL) => {
+                            ack_coalescer.flush_pending(&carrier).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    carrier.recv_frame().await
+                };
+
+                match res {
+                    Ok(frame) => {
+                        if !handle_client_data_frame(&inner, &carrier, &mut ack_coalescer, frame)
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let is_active = {
+                            let st = inner.state.lock().await;
+                            st.active_epoch == epoch
+                        };
+                        if is_active && !inner.closed.load(Ordering::Relaxed) {
+                            inner.migrate_notify.notify_one();
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+
+        (data_abort, None)
+    }
 }
 
 fn spawn_client_dgram_reader(
@@ -762,11 +1115,48 @@ async fn client_health_and_migration_loop(inner: Arc<AgileClientInner>) {
 
         match active_kind {
             CarrierKind::Quic => {
-                // Evaluate blackhole & grayhole conditions on QUIC.
+                // Evaluate blackhole & grayhole conditions on QUIC using delta packet loss,
+                // baseline-scaled timeouts, and a bulk-throughput guard to prevent false migrations.
                 let metrics = active_carrier.metrics();
-                let (blackholed, grayholed, degraded_rtt_ms) = {
+                let (sent_pkts, lost_pkts) = active_carrier.path_packet_counts();
+                let (blackholed, grayholed, degraded_rtt_ms, effective_delta_loss) = {
                     let mut h = inner.health.lock().await;
                     let now = Instant::now();
+
+                    // Compute delta packet loss & active throughput over >= 50 ms sampling windows.
+                    let elapsed_secs = now.saturating_duration_since(h.prev_sample_time).as_secs_f64();
+                    if elapsed_secs >= 0.05 {
+                        let delta_sent = sent_pkts.saturating_sub(h.prev_sent_packets);
+                        let delta_lost = lost_pkts.saturating_sub(h.prev_lost_packets);
+                        h.last_delta_loss_rate = if delta_sent >= 20 {
+                            (delta_lost as f64 / delta_sent as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+
+                        let delta_bytes_sent = metrics.bytes_sent.saturating_sub(h.prev_bytes_sent);
+                        let delta_bytes_recv = metrics.bytes_recv.saturating_sub(h.prev_bytes_recv);
+                        let delta_bytes = delta_bytes_sent.saturating_add(delta_bytes_recv);
+                        h.last_throughput_bps = delta_bytes as f64 / elapsed_secs;
+                        h.last_delta_bytes_recv = delta_bytes_recv;
+
+                        h.prev_sent_packets = sent_pkts;
+                        h.prev_lost_packets = lost_pkts;
+                        h.prev_bytes_sent = metrics.bytes_sent;
+                        h.prev_bytes_recv = metrics.bytes_recv;
+                        h.prev_sample_time = now;
+                    }
+
+                    let delta_loss_rate = h.last_delta_loss_rate;
+                    let bulk_active = h.last_throughput_bps >= BULK_THROUGHPUT_GUARD_BPS
+                        && h.last_delta_bytes_recv > 0;
+
+                    let effective_blackhole_timeout = match h.baseline_rtt_ms {
+                        Some(base_ms) => {
+                            grayhole_timeout.max(Duration::from_secs_f64((base_ms / 1000.0) * 6.0))
+                        }
+                        None => grayhole_timeout,
+                    };
 
                     // Expire timed-out pings and check blackhole condition.
                     let mut expired_nonces = Vec::new();
@@ -776,7 +1166,7 @@ async fn client_health_and_migration_loop(inner: Arc<AgileClientInner>) {
                         if age > max_pending_age {
                             max_pending_age = age;
                         }
-                        if age >= grayhole_timeout {
+                        if age >= effective_blackhole_timeout {
                             expired_nonces.push(n);
                         }
                     }
@@ -788,22 +1178,32 @@ async fn client_health_and_migration_loop(inner: Arc<AgileClientInner>) {
 
                     let is_blackhole = ping_send_err
                         || active_carrier.is_closed()
-                        || has_timeout
-                        || max_pending_age >= grayhole_timeout;
+                        || ((has_timeout || max_pending_age >= effective_blackhole_timeout)
+                            && !bulk_active);
 
-                    let base = h.baseline_rtt_ms.unwrap_or(15.0).max(5.0);
                     let observed_rtt = h.latest_rtt_ms.max(metrics.rtt_ms);
-                    let rtt_spike = observed_rtt > (base * 3.0).max(60.0);
-                    let high_loss = metrics.loss_rate > 0.15 || h.probe_loss_rate() > 0.15;
+                    // Never evaluate rtt_spike until baseline_rtt_ms has been measured.
+                    let rtt_spike = match h.baseline_rtt_ms {
+                        Some(base_ms) => observed_rtt > (base_ms.max(5.0) * 3.0).max(60.0),
+                        None => false,
+                    };
+                    let high_loss = delta_loss_rate > 0.15 || h.probe_loss_rate() > 0.15;
 
-                    if rtt_spike || high_loss {
+                    if bulk_active {
+                        // Active bulk throughput (>= 128 KiB/s with peer traffic/ACKs) proves
+                        // UDP is healthy and NOT a 10 kbps grayhole: suppress rtt_spike strikes.
+                        h.degraded_strikes = 0;
+                    } else if rtt_spike || high_loss {
                         h.degraded_strikes = h.degraded_strikes.saturating_add(1);
                     } else {
                         h.degraded_strikes = 0;
                     }
 
-                    let is_grayhole = !is_blackhole && (high_loss || h.degraded_strikes >= 2);
-                    (is_blackhole, is_grayhole, observed_rtt)
+                    let is_grayhole = !is_blackhole
+                        && !bulk_active
+                        && (high_loss || h.degraded_strikes >= 2);
+                    let eff_loss = delta_loss_rate.max(h.probe_loss_rate());
+                    (is_blackhole, is_grayhole, observed_rtt, eff_loss)
                 };
 
                 if blackholed {
@@ -820,15 +1220,11 @@ async fn client_health_and_migration_loop(inner: Arc<AgileClientInner>) {
                     if let Ok((h2_carrier, tcp_rtt_ms)) =
                         probe_h2_carrier(&inner.config, grayhole_timeout).await
                     {
-                        let effective_loss = {
-                            let h = inner.health.lock().await;
-                            metrics.loss_rate.max(h.probe_loss_rate())
-                        };
-                        if effective_loss > 0.15 || tcp_rtt_ms < degraded_rtt_ms * 0.7 {
+                        if effective_delta_loss > 0.15 || tcp_rtt_ms < degraded_rtt_ms * 0.7 {
                             tracing::warn!(
                                 quic_rtt_ms = degraded_rtt_ms,
                                 tcp_rtt_ms,
-                                loss = effective_loss,
+                                loss = effective_delta_loss,
                                 "UDP grayhole detected; migrating session to faster H2/TCP carrier"
                             );
                             if let Err(err) = migrate_client_to_h2(&inner, Some(h2_carrier)).await {
@@ -1113,6 +1509,9 @@ async fn perform_client_carrier_swap(
         if let Some(old_r) = st.reader_abort.take() {
             old_r.abort();
         }
+        if let Some(old_c) = st.ctrl_reader_abort.take() {
+            old_c.abort();
+        }
         if let Some(old_d) = st.dgram_abort.take() {
             old_d.abort();
         }
@@ -1120,6 +1519,9 @@ async fn perform_client_carrier_swap(
         let old_epoch = st.active_epoch;
         let old_carrier = std::mem::replace(&mut st.active_carrier, new_carrier.clone());
         st.active_epoch = next_epoch;
+        inner
+            .is_quic_active
+            .store(new_carrier.kind() == CarrierKind::Quic, Ordering::Release);
 
         match new_carrier.kind() {
             CarrierKind::H2Tcp => st.migrations_to_h2 += 1,
@@ -1127,11 +1529,10 @@ async fn perform_client_carrier_swap(
             CarrierKind::Stdio => {}
         }
 
-        st.reader_abort = Some(spawn_client_frame_reader(
-            Arc::clone(inner),
-            new_carrier.clone(),
-            next_epoch,
-        ));
+        let (data_abort, ctrl_abort) =
+            spawn_client_frame_readers(Arc::clone(inner), new_carrier.clone(), next_epoch);
+        st.reader_abort = Some(data_abort);
+        st.ctrl_reader_abort = ctrl_abort;
         st.dgram_abort = Some(spawn_client_dgram_reader(
             Arc::clone(inner),
             new_carrier.clone(),
@@ -1173,6 +1574,7 @@ struct ServerSessionData {
     active_carrier: CarrierConnection,
     active_epoch: u64,
     reader_abort: Option<tokio::task::AbortHandle>,
+    ctrl_reader_abort: Option<tokio::task::AbortHandle>,
     dgram_abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -1180,8 +1582,10 @@ struct LiveServerSession {
     session_id: [u8; 16],
     resume_secret: SecretBytes32,
     state: Mutex<ServerSessionData>,
+    bulk_hub: BulkTransferHub,
     app_frame_tx: mpsc::Sender<Frame>,
     app_dgram_tx: mpsc::Sender<Bytes>,
+    is_quic_active: AtomicBool,
     closed: AtomicBool,
     closed_notify: Arc<Notify>,
 }
@@ -1214,6 +1618,36 @@ impl AgileServerSession {
     /// Live [`CarrierMetrics`] of the active carrier.
     pub async fn metrics(&self) -> CarrierMetrics {
         self.live.state.lock().await.active_carrier.metrics()
+    }
+
+    /// Returns `true` if this server session's active carrier is QUIC and supports raw bulk streams.
+    #[inline]
+    pub fn has_quic_bulk(&self) -> bool {
+        self.live.is_quic_active.load(Ordering::Acquire)
+    }
+
+    /// Registers a `transfer_id` and 128-bit `stream_token` in the server-wide [`BulkTransferHub`]
+    /// to receive authenticated incoming raw bulk streams (`STREAM_TAG_BULK = 0x02`) arriving on
+    /// either the primary QUIC carrier or dedicated parallel bulk QUIC connections.
+    pub async fn register_bulk_transfer(
+        &self,
+        transfer_id: u64,
+        stream_token: [u8; 16],
+    ) -> Result<mpsc::Receiver<AcceptedBulkStream>> {
+        if self.live.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::Closed);
+        }
+        if !self.has_quic_bulk() {
+            return Err(TransportError::InvalidState(
+                "bulk QUIC streams require an active QUIC carrier".into(),
+            ));
+        }
+        Ok(self.live.bulk_hub.register(transfer_id, stream_token).await)
+    }
+
+    /// Unregisters a previously registered `transfer_id` from the server-wide [`BulkTransferHub`].
+    pub async fn unregister_bulk_transfer(&self, transfer_id: u64) {
+        self.live.bulk_hub.unregister(transfer_id).await;
     }
 
     /// Sends reliable ordered channel data from server to client, buffering unacknowledged
@@ -1288,6 +1722,54 @@ impl AgileServerSession {
         Ok(())
     }
 
+    /// Pipelined send from server to client without per-frame `oneshot` ack waits.
+    pub async fn send_frame_pipelined(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        if self.live.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::Closed);
+        }
+        let (wire_frame, carrier) = {
+            let mut st = self.live.state.lock().await;
+            let wire = match frame {
+                Frame::ChannelOpen {
+                    channel_id,
+                    kind,
+                    qos_tier,
+                    target,
+                    resume_offset,
+                } => {
+                    let _ = st
+                        .session
+                        .open_channel(channel_id, kind, qos_tier, target.clone());
+                    Frame::ChannelOpen {
+                        channel_id,
+                        kind,
+                        qos_tier,
+                        target,
+                        resume_offset,
+                    }
+                }
+                Frame::ChannelData {
+                    channel_id,
+                    offset: _,
+                    data,
+                } => {
+                    ensure_channel_open(&mut st.session, channel_id);
+                    let (offset, _) = st.session.record_outbound(channel_id, &data)?;
+                    Frame::ChannelData {
+                        channel_id,
+                        offset,
+                        data,
+                    }
+                }
+                other => other,
+            };
+            (wire, st.active_carrier.clone())
+        };
+
+        let _ = carrier.send_frame_pipelined(wire_frame, tier).await;
+        Ok(())
+    }
+
     /// Receives the next deduplicated L5.5 frame from the client across carrier swaps.
     pub async fn recv_frame(&self) -> Result<Frame> {
         if self.live.closed.load(Ordering::Relaxed) {
@@ -1321,6 +1803,9 @@ impl AgileServerSession {
         if let Some(h) = st.reader_abort.take() {
             h.abort();
         }
+        if let Some(h) = st.ctrl_reader_abort.take() {
+            h.abort();
+        }
         if let Some(h) = st.dgram_abort.take() {
             h.abort();
         }
@@ -1331,6 +1816,7 @@ impl AgileServerSession {
 struct AgileServerShared {
     sessions: RwLock<HashMap<[u8; 16], Arc<LiveServerSession>>>,
     strike_register: Mutex<ZeroRttStrikeRegister>,
+    bulk_hub: BulkTransferHub,
     new_session_tx: mpsc::Sender<AgileServerSession>,
     auth_hook: Option<SessionAuthHook>,
     total_accepted_sessions: AtomicU64,
@@ -1395,6 +1881,7 @@ impl AgileServer {
         let shared = Arc::new(AgileServerShared {
             sessions: RwLock::new(HashMap::new()),
             strike_register: Mutex::new(ZeroRttStrikeRegister::with_defaults()),
+            bulk_hub: BulkTransferHub::new(),
             new_session_tx,
             auth_hook,
             total_accepted_sessions: AtomicU64::new(0),
@@ -1410,12 +1897,14 @@ impl AgileServer {
                     break;
                 };
                 let shared_c = Arc::clone(&q_shared);
+                let hub_c = q_shared.bulk_hub.clone();
                 tokio::spawn(async move {
-                    match QuicServer::upgrade_incoming(incoming).await {
-                        Ok(carrier) => {
+                    match QuicServer::upgrade_incoming_with_hub(incoming, hub_c).await {
+                        Ok(IncomingQuic::Session(carrier)) => {
                             handle_incoming_carrier(shared_c, CarrierConnection::Quic(carrier))
                                 .await;
                         }
+                        Ok(IncomingQuic::BulkHandled) => {}
                         Err(err) => {
                             tracing::debug!("QUIC incoming handshake failed: {err}");
                         }
@@ -1589,8 +2078,9 @@ async fn handle_incoming_carrier(shared: Arc<AgileServerShared>, carrier: Carrie
                     }
                 };
 
-                let (app_frame_tx, app_frame_rx) = mpsc::channel::<Frame>(512);
+                let (app_frame_tx, app_frame_rx) = mpsc::channel::<Frame>(2048);
                 let (app_dgram_tx, app_dgram_rx) = mpsc::channel::<Bytes>(256);
+                let is_quic = carrier.kind() == CarrierKind::Quic;
 
                 let live = Arc::new(LiveServerSession {
                     session_id,
@@ -1600,10 +2090,13 @@ async fn handle_incoming_carrier(shared: Arc<AgileServerShared>, carrier: Carrie
                         active_carrier: carrier.clone(),
                         active_epoch: 0,
                         reader_abort: None,
+                        ctrl_reader_abort: None,
                         dgram_abort: None,
                     }),
+                    bulk_hub: shared.bulk_hub.clone(),
                     app_frame_tx,
                     app_dgram_tx,
+                    is_quic_active: AtomicBool::new(is_quic),
                     closed: AtomicBool::new(false),
                     closed_notify: Arc::new(Notify::new()),
                 });
@@ -1640,12 +2133,14 @@ async fn handle_incoming_carrier(shared: Arc<AgileServerShared>, carrier: Carrie
 
                 {
                     let mut st = live.state.lock().await;
-                    st.reader_abort = Some(spawn_server_frame_reader(
+                    let (data_abort, ctrl_abort) = spawn_server_frame_readers(
                         Arc::clone(&shared),
                         Arc::clone(&live),
                         carrier.clone(),
                         0,
-                    ));
+                    );
+                    st.reader_abort = Some(data_abort);
+                    st.ctrl_reader_abort = ctrl_abort;
                     st.dgram_abort = Some(spawn_server_dgram_reader(Arc::clone(&live), carrier));
                 }
 
@@ -1726,18 +2221,25 @@ async fn handle_incoming_carrier(shared: Arc<AgileServerShared>, carrier: Carrie
                             if let Some(old_r) = st.reader_abort.take() {
                                 old_r.abort();
                             }
+                            if let Some(old_c) = st.ctrl_reader_abort.take() {
+                                old_c.abort();
+                            }
                             if let Some(old_d) = st.dgram_abort.take() {
                                 old_d.abort();
                             }
                             let _old_carrier =
                                 std::mem::replace(&mut st.active_carrier, carrier.clone());
                             st.active_epoch = carrier_epoch;
-                            st.reader_abort = Some(spawn_server_frame_reader(
+                            live.is_quic_active
+                                .store(carrier.kind() == CarrierKind::Quic, Ordering::Release);
+                            let (data_abort, ctrl_abort) = spawn_server_frame_readers(
                                 Arc::clone(&shared),
                                 Arc::clone(&live),
                                 carrier.clone(),
                                 carrier_epoch,
-                            ));
+                            );
+                            st.reader_abort = Some(data_abort);
+                            st.ctrl_reader_abort = ctrl_abort;
                             st.dgram_abort =
                                 Some(spawn_server_dgram_reader(Arc::clone(&live), carrier.clone()));
                             plan
@@ -1782,145 +2284,265 @@ async fn handle_incoming_carrier(shared: Arc<AgileServerShared>, carrier: Carrie
     }
 }
 
-fn spawn_server_frame_reader(
+async fn handle_server_ctrl_frame(
+    shared: &Arc<AgileServerShared>,
+    live: &Arc<LiveServerSession>,
+    carrier: &CarrierConnection,
+    frame: Frame,
+) -> bool {
+    match frame {
+        Frame::DoctorPing {
+            nonce,
+            timestamp_us,
+        } => {
+            let m = carrier.metrics();
+            let info = format!(
+                r#"{{"carrier":"{}","pq_suite":"0x{:04x}","kx":"{}"}}"#,
+                m.kind, m.pq_suite_id, m.kx_group
+            );
+            let _ = carrier
+                .send_frame_pipelined(
+                    Frame::DoctorPong {
+                        nonce,
+                        client_ts_us: timestamp_us,
+                        server_info_json: info,
+                    },
+                    QosTier::Tier0Control,
+                )
+                .await;
+            true
+        }
+        Frame::DoctorPong { .. } => true,
+        Frame::CarrierDrain { .. } => {
+            carrier.close();
+            false
+        }
+        Frame::ChannelClose { channel_id: 0, .. } => {
+            // Explicit graceful session close from client.
+            live.closed.store(true, Ordering::Relaxed);
+            shared.sessions.write().await.remove(&live.session_id);
+            live.closed_notify.notify_waiters();
+            carrier.close();
+            false
+        }
+        Frame::ChannelAck {
+            channel_id,
+            ack_offset,
+        } => {
+            {
+                let mut st = live.state.lock().await;
+                let _ = st.session.acknowledge_outbound(channel_id, ack_offset);
+            }
+            // Forward real client ACK watermarks to channel handlers (e.g., PTY flood coalescer).
+            let _ = live.app_frame_tx.try_send(Frame::ChannelAck {
+                channel_id,
+                ack_offset,
+            });
+            true
+        }
+        other => {
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(f)) =
+                live.app_frame_tx.try_send(other)
+            {
+                let tx = live.app_frame_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(f).await;
+                });
+            }
+            true
+        }
+    }
+}
+
+async fn handle_server_data_frame(
+    shared: &Arc<AgileServerShared>,
+    live: &Arc<LiveServerSession>,
+    carrier: &CarrierConnection,
+    ack_coalescer: &mut AckCoalescer,
+    frame: Frame,
+) -> bool {
+    match frame {
+        Frame::DoctorPing { .. }
+        | Frame::DoctorPong { .. }
+        | Frame::CarrierDrain { .. }
+        | Frame::ChannelClose { channel_id: 0, .. }
+        | Frame::ChannelAck { .. } => handle_server_ctrl_frame(shared, live, carrier, frame).await,
+        Frame::ChannelOpen {
+            channel_id,
+            kind,
+            qos_tier,
+            target,
+            resume_offset,
+        } => {
+            let is_new = {
+                let mut st = live.state.lock().await;
+                st.session
+                    .open_channel(channel_id, kind, qos_tier, target.clone())
+                    .is_ok()
+            };
+            if is_new {
+                let _ = live
+                    .app_frame_tx
+                    .send(Frame::ChannelOpen {
+                        channel_id,
+                        kind,
+                        qos_tier,
+                        target,
+                        resume_offset,
+                    })
+                    .await;
+            }
+            true
+        }
+        Frame::ChannelData {
+            channel_id,
+            offset,
+            data,
+        } => {
+            let (deliver, ack_offset) = {
+                let mut st = live.state.lock().await;
+                ensure_channel_open(&mut st.session, channel_id);
+                let new_bytes = st
+                    .session
+                    .record_inbound(channel_id, offset, data.len())
+                    .unwrap_or(0);
+                let ack_off = st
+                    .session
+                    .channel(channel_id)
+                    .map(|c| c.rx_offset)
+                    .unwrap_or(0);
+                if new_bytes == 0 {
+                    (None, ack_off)
+                } else {
+                    let slice = if new_bytes == data.len() {
+                        data
+                    } else {
+                        data.slice(data.len() - new_bytes..)
+                    };
+                    let deliver_offset = ack_off.saturating_sub(new_bytes as u64);
+                    (
+                        Some(Frame::ChannelData {
+                            channel_id,
+                            offset: deliver_offset,
+                            data: slice,
+                        }),
+                        ack_off,
+                    )
+                }
+            };
+
+            if let Some(frame) = deliver {
+                let _ = live.app_frame_tx.send(frame).await;
+            }
+            ack_coalescer.on_rx_offset(carrier, channel_id, ack_offset).await;
+            true
+        }
+        other => {
+            let _ = live.app_frame_tx.send(other).await;
+            true
+        }
+    }
+}
+
+fn spawn_server_frame_readers(
     shared: Arc<AgileServerShared>,
     live: Arc<LiveServerSession>,
     carrier: CarrierConnection,
     _epoch: u64,
-) -> tokio::task::AbortHandle {
-    tokio::spawn(async move {
-        loop {
-            match carrier.recv_frame().await {
-                Ok(Frame::DoctorPing {
-                    nonce,
-                    timestamp_us,
-                }) => {
-                    let m = carrier.metrics();
-                    let info = format!(
-                        r#"{{"carrier":"{}","pq_suite":"0x{:04x}","kx":"{}"}}"#,
-                        m.kind, m.pq_suite_id, m.kx_group
-                    );
-                    let _ = carrier
-                        .send_frame(Frame::DoctorPong {
-                            nonce,
-                            client_ts_us: timestamp_us,
-                            server_info_json: info,
-                        })
-                        .await;
-                }
-                Ok(Frame::DoctorPong { .. }) => {}
-                Ok(Frame::CarrierDrain { .. }) => {
-                    carrier.close();
-                    break;
-                }
-                Ok(Frame::ChannelClose { channel_id: 0, .. }) => {
-                    // Explicit graceful session close from client.
-                    live.closed.store(true, Ordering::Relaxed);
-                    shared.sessions.write().await.remove(&live.session_id);
-                    live.closed_notify.notify_waiters();
-                    carrier.close();
-                    break;
-                }
-                Ok(Frame::ChannelAck {
-                    channel_id,
-                    ack_offset,
-                }) => {
-                    {
-                        let mut st = live.state.lock().await;
-                        let _ = st.session.acknowledge_outbound(channel_id, ack_offset);
-                    }
-                    // Forward real client ACK watermarks to channel handlers (e.g., PTY flood coalescer).
-                    let _ = live.app_frame_tx.try_send(Frame::ChannelAck {
-                        channel_id,
-                        ack_offset,
-                    });
-                }
-                Ok(Frame::ChannelOpen {
-                    channel_id,
-                    kind,
-                    qos_tier,
-                    target,
-                    resume_offset,
-                }) => {
-                    let is_new = {
-                        let mut st = live.state.lock().await;
-                        st.session
-                            .open_channel(channel_id, kind, qos_tier, target.clone())
-                            .is_ok()
-                    };
-                    if is_new {
-                        let _ = live
-                            .app_frame_tx
-                            .send(Frame::ChannelOpen {
-                                channel_id,
-                                kind,
-                                qos_tier,
-                                target,
-                                resume_offset,
-                            })
-                            .await;
-                    }
-                }
-                Ok(Frame::ChannelData {
-                    channel_id,
-                    offset,
-                    data,
-                }) => {
-                    let (deliver, ack_offset) = {
-                        let mut st = live.state.lock().await;
-                        ensure_channel_open(&mut st.session, channel_id);
-                        let new_bytes = st
-                            .session
-                            .record_inbound(channel_id, offset, data.len())
-                            .unwrap_or(0);
-                        let ack_off = st
-                            .session
-                            .channel(channel_id)
-                            .map(|c| c.rx_offset)
-                            .unwrap_or(0);
-                        if new_bytes == 0 {
-                            (None, ack_off)
-                        } else {
-                            let slice = if new_bytes == data.len() {
-                                data
-                            } else {
-                                data.slice(data.len() - new_bytes..)
-                            };
-                            let deliver_offset = ack_off.saturating_sub(new_bytes as u64);
-                            (
-                                Some(Frame::ChannelData {
-                                    channel_id,
-                                    offset: deliver_offset,
-                                    data: slice,
-                                }),
-                                ack_off,
-                            )
-                        }
-                    };
-
-                    if let Some(frame) = deliver {
-                        let _ = live.app_frame_tx.send(frame).await;
-                    }
-                    let c_ack = carrier.clone();
-                    tokio::spawn(async move {
-                        let _ = c_ack
-                            .send_frame(Frame::ChannelAck {
-                                channel_id,
-                                ack_offset,
-                            })
-                            .await;
-                    });
-                }
-                Ok(other) => {
-                    let _ = live.app_frame_tx.send(other).await;
-                }
-                Err(_) => {
+) -> (tokio::task::AbortHandle, Option<tokio::task::AbortHandle>) {
+    if let CarrierConnection::Quic(quic) = carrier.clone() {
+        // Dedicated QUIC control-stream reader task on server: DoctorPing/DoctorPong/ChannelAck
+        // are ALWAYS serviced immediately regardless of app_frame_tx bulk backpressure.
+        let shared_ctrl = Arc::clone(&shared);
+        let live_ctrl = Arc::clone(&live);
+        let carrier_ctrl = carrier.clone();
+        let quic_ctrl = quic.clone();
+        let ctrl_abort = tokio::spawn(async move {
+            while let Ok(frame) = quic_ctrl.recv_ctrl_frame().await {
+                if !handle_server_ctrl_frame(&shared_ctrl, &live_ctrl, &carrier_ctrl, frame).await {
                     break;
                 }
             }
-        }
-    })
-    .abort_handle()
+        })
+        .abort_handle();
+
+        // Dedicated QUIC data-stream reader task with coalesced ChannelAck flushing.
+        let data_abort = tokio::spawn(async move {
+            let mut ack_coalescer = AckCoalescer::new();
+            loop {
+                let res = if ack_coalescer.has_pending() {
+                    tokio::select! {
+                        biased;
+                        r = quic.recv_data_frame() => r,
+                        _ = tokio::time::sleep(CHANNEL_ACK_COALESCE_INTERVAL) => {
+                            ack_coalescer.flush_pending(&carrier).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    quic.recv_data_frame().await
+                };
+
+                match res {
+                    Ok(frame) => {
+                        if !handle_server_data_frame(
+                            &shared,
+                            &live,
+                            &carrier,
+                            &mut ack_coalescer,
+                            frame,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .abort_handle();
+
+        (data_abort, Some(ctrl_abort))
+    } else {
+        let data_abort = tokio::spawn(async move {
+            let mut ack_coalescer = AckCoalescer::new();
+            loop {
+                let res = if ack_coalescer.has_pending() {
+                    tokio::select! {
+                        biased;
+                        r = carrier.recv_frame() => r,
+                        _ = tokio::time::sleep(CHANNEL_ACK_COALESCE_INTERVAL) => {
+                            ack_coalescer.flush_pending(&carrier).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    carrier.recv_frame().await
+                };
+
+                match res {
+                    Ok(frame) => {
+                        if !handle_server_data_frame(
+                            &shared,
+                            &live,
+                            &carrier,
+                            &mut ack_coalescer,
+                            frame,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .abort_handle();
+
+        (data_abort, None)
+    }
 }
 
 fn spawn_server_dgram_reader(

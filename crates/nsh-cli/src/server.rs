@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -18,32 +18,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
 use nix::sys::signal::Signal;
 use nsh_crypto::{
     AuditChain, AuditEntry, AuditEvent, HostIdentity, PqRatchetState, RekeyOffer,
     generate_session_id,
 };
-use nsh_proto::{ChannelKind, Frame, KeystrokeDeduplicator, PROTOCOL_VERSION};
+use nsh_proto::{ChannelKind, Frame, KeystrokeDeduplicator, PROTOCOL_VERSION, QosTier};
 use nsh_pty::{
     AdaptiveFloodCoalescer, DEFAULT_MAX_CWD_ENTRIES, FloodAction, PassiveVtObserver,
     PtyReadEvent, ScrollbackRingLog, ServerPty, build_shadow_delta,
 };
-use nsh_transfer::delta::{
-    ChunkProfile, FileManifest, FileSyncChunk, FileSyncComplete, FileSyncManifest,
-    FileSyncMessage, FileSyncNeedChunks, apply_chunks_with_plan, compute_delta_plan,
-    compute_manifest_with_profile, read_chunk_from_file,
-};
 use nsh_transport::{
-    AgileServer, AgileServerSession, CarrierKind, CarrierMetrics, QuicTransportOptions,
-    StdioCarrier,
+    AcceptedBulkStream, AgileServer, AgileServerSession, CarrierKind, CarrierMetrics,
+    QuicTransportOptions, StdioCarrier,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::agent::exec_rpc::{
     AgentBackend, AgentError, DoctorResp, LocalProcessBackend, SessionSnapshotReq,
@@ -118,7 +113,7 @@ struct PtyRegistryEntry {
 }
 
 /// Shared daemon state across all active sessions.
-struct SharedServerState {
+pub(crate) struct SharedServerState {
     fingerprint: String,
     audit_pubkey: [u8; 32],
     audit_chain: StdMutex<AuditChain>,
@@ -151,7 +146,7 @@ impl SharedServerState {
         })
     }
 
-    fn record_audit(&self, event: AuditEvent) {
+    pub(crate) fn record_audit(&self, event: AuditEvent) {
         let ts = now_unix_secs();
         let entry_opt = {
             let mut chain = self
@@ -476,7 +471,7 @@ pub async fn serve_stdio_carrier(carrier: StdioCarrier, config: NshdConfig) -> R
 // ============================================================================
 
 #[derive(Clone)]
-enum SessionTransport {
+pub(crate) enum SessionTransport {
     Agile(Arc<AgileServerSession>),
     Stdio {
         carrier: StdioCarrier,
@@ -514,10 +509,43 @@ impl SessionTransport {
         }
     }
 
-    async fn send_frame(&self, frame: Frame) -> Result<()> {
+    pub(crate) async fn send_frame(&self, frame: Frame) -> Result<()> {
         match self {
             SessionTransport::Agile(s) => Ok(s.send_frame(frame).await?),
             SessionTransport::Stdio { carrier, .. } => Ok(carrier.send_frame(frame).await?),
+        }
+    }
+
+    pub(crate) async fn send_frame_pipelined(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        match self {
+            SessionTransport::Agile(s) => Ok(s.send_frame_pipelined(frame, tier).await?),
+            SessionTransport::Stdio { carrier, .. } => Ok(carrier.send_frame(frame).await?),
+        }
+    }
+
+    pub(crate) fn has_quic_bulk(&self) -> bool {
+        match self {
+            SessionTransport::Agile(s) => s.has_quic_bulk(),
+            SessionTransport::Stdio { .. } => false,
+        }
+    }
+
+    pub(crate) async fn register_bulk_transfer(
+        &self,
+        transfer_id: u64,
+        stream_token: [u8; 16],
+    ) -> Result<mpsc::Receiver<AcceptedBulkStream>> {
+        match self {
+            SessionTransport::Agile(s) => Ok(s.register_bulk_transfer(transfer_id, stream_token).await?),
+            SessionTransport::Stdio { .. } => {
+                bail!("bulk QUIC streams are not supported on stdio carrier")
+            }
+        }
+    }
+
+    pub(crate) async fn unregister_bulk_transfer(&self, transfer_id: u64) {
+        if let SessionTransport::Agile(s) = self {
+            s.unregister_bulk_transfer(transfer_id).await;
         }
     }
 
@@ -1741,36 +1769,8 @@ async fn build_live_session_snapshot(
 }
 
 // ============================================================================
-// 4. ChannelKind::FileSync Handler (FastCDC + BLAKE3 Delta Upload & Download)
+// 4. ChannelKind::FileSync Handler (Delegated to `crate::file_sync`)
 // ============================================================================
-
-async fn recv_filesync_msg(rx: &mut mpsc::Receiver<Frame>) -> Result<FileSyncMessage> {
-    while let Some(frame) = rx.recv().await {
-        match frame {
-            Frame::FileSyncMsg { payload, .. } => {
-                return FileSyncMessage::decode(&payload).context("decode FileSyncMessage");
-            }
-            Frame::ChannelClose { reason, .. } => {
-                bail!("FileSync channel closed: {reason}");
-            }
-            Frame::ErrorFrame { code, message } => {
-                bail!("FileSync remote error ({code}): {message}");
-            }
-            _ => {}
-        }
-    }
-    bail!("FileSync channel ended unexpectedly")
-}
-
-/// Partial-transfer chunk resume cache path in the destination directory.
-fn resume_cache_path(dst: &Path, total_hash: &[u8; 32]) -> PathBuf {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let prefix = hex::encode(&total_hash[..8]);
-    parent.join(format!(".nsh-resume-{prefix}.chunks"))
-}
 
 /// Load any previously verified chunks from a partial resume cache file.
 pub fn load_partial_chunks(path: &Path) -> HashMap<[u8; 32], Vec<u8>> {
@@ -1813,230 +1813,13 @@ pub fn append_partial_chunk(path: &Path, hash: &[u8; 32], data: &[u8]) {
 async fn handle_file_sync_channel(
     channel_id: u64,
     target: String,
-    mut rx: mpsc::Receiver<Frame>,
+    rx: mpsc::Receiver<Frame>,
     transport: SessionTransport,
     shared: Arc<SharedServerState>,
     sid_hex: String,
 ) {
-    let res = if let Some(remote_path) = target.strip_prefix("put:") {
-        handle_file_upload(channel_id, Path::new(remote_path), &mut rx, &transport, &shared, &sid_hex).await
-    } else if let Some(remote_path) = target.strip_prefix("get:") {
-        handle_file_download(channel_id, Path::new(remote_path), &mut rx, &transport, &shared, &sid_hex).await
-    } else {
-        Err(anyhow!(
-            "invalid FileSync target '{target}' (expected 'put:<path>' or 'get:<path>')"
-        ))
-    };
-
-    match res {
-        Ok(()) => {
-            let _ = transport
-                .send_frame(Frame::ChannelClose {
-                    channel_id,
-                    exit_code: Some(0),
-                    reason: "file_sync_ok".into(),
-                })
-                .await;
-        }
-        Err(err) => {
-            debug!(channel_id, error = %err, "FileSync channel failed");
-            let _ = transport
-                .send_frame(Frame::ChannelClose {
-                    channel_id,
-                    exit_code: Some(1),
-                    reason: err.to_string(),
-                })
-                .await;
-        }
-    }
-}
-
-async fn handle_file_upload(
-    channel_id: u64,
-    dst_path: &Path,
-    rx: &mut mpsc::Receiver<Frame>,
-    transport: &SessionTransport,
-    shared: &SharedServerState,
-    sid_hex: &str,
-) -> Result<()> {
-    let hello = match recv_filesync_msg(rx).await? {
-        FileSyncMessage::Hello(h) => h,
-        other => bail!("expected FileSync Hello, got {other:?}"),
-    };
-    let profile: ChunkProfile = hello.profile;
-    profile.validate()?;
-
-    let src_manifest: FileManifest = match recv_filesync_msg(rx).await? {
-        FileSyncMessage::Manifest(FileSyncManifest { manifest }) => manifest,
-        other => bail!("expected FileSync Manifest, got {other:?}"),
-    };
-
-    let existing_manifest = if dst_path.exists() {
-        compute_manifest_with_profile(dst_path, profile).ok()
-    } else {
-        None
-    };
-
-    let cache_path = resume_cache_path(dst_path, &src_manifest.total_hash);
-    let mut received_chunks = load_partial_chunks(&cache_path);
-    let partial_hashes: HashSet<[u8; 32]> = received_chunks.keys().copied().collect();
-
-    let plan = compute_delta_plan(&src_manifest, existing_manifest.as_ref(), &partial_hashes);
-
-    let need_msg = FileSyncMessage::NeedChunks(FileSyncNeedChunks {
-        missing_chunks: plan.missing_chunks.clone(),
-    });
-    transport
-        .send_frame(Frame::FileSyncMsg {
-            channel_id,
-            payload: need_msg.encode(),
-        })
-        .await?;
-
-    let mut remaining: HashSet<u32> = plan.missing_chunks.iter().copied().collect();
-    let mut wire_bytes_transferred: u64 = 0;
-    let mut wire_chunks_sent: u32 = 0;
-
-    while !remaining.is_empty() {
-        match recv_filesync_msg(rx).await? {
-            FileSyncMessage::Chunk(FileSyncChunk {
-                index, hash, data, ..
-            }) => {
-                let actual = *blake3::hash(&data).as_bytes();
-                if actual != hash {
-                    bail!(
-                        "uploaded chunk {index} BLAKE3 mismatch: expected {}, got {}",
-                        hex::encode(hash),
-                        hex::encode(actual)
-                    );
-                }
-                append_partial_chunk(&cache_path, &hash, &data);
-                wire_bytes_transferred += data.len() as u64;
-                wire_chunks_sent += 1;
-                received_chunks.insert(hash, data);
-                remaining.remove(&index);
-            }
-            other => bail!("expected FileSync Chunk, got {other:?}"),
-        }
-    }
-
-    let existing_ref = dst_path.exists().then_some(dst_path);
-    let stats = apply_chunks_with_plan(
-        dst_path,
-        existing_ref,
-        &src_manifest,
-        &plan,
-        &received_chunks,
-    )
-    .with_context(|| format!("apply chunks to {}", dst_path.display()))?;
-
-    let _ = fs::remove_file(&cache_path);
-
-    let reused_total = (src_manifest.chunks.len() as u32).saturating_sub(wire_chunks_sent);
-    let complete = FileSyncMessage::Complete(FileSyncComplete {
-        total_hash: src_manifest.total_hash,
-        total_bytes: stats.total_bytes,
-        bytes_transferred: wire_bytes_transferred,
-        chunks_reused: reused_total,
-        chunks_sent: wire_chunks_sent,
-    });
-    transport
-        .send_frame(Frame::FileSyncMsg {
-            channel_id,
-            payload: complete.encode(),
-        })
-        .await?;
-
-    shared.record_audit(AuditEvent::FileTransfer {
-        session_id: sid_hex.to_owned(),
-        direction: "upload".into(),
-        path: dst_path.to_string_lossy().into_owned(),
-        bytes: stats.total_bytes,
-        sha256_hex: hex::encode(src_manifest.total_hash),
-    });
-
-    Ok(())
-}
-
-async fn handle_file_download(
-    channel_id: u64,
-    src_path: &Path,
-    rx: &mut mpsc::Receiver<Frame>,
-    transport: &SessionTransport,
-    shared: &SharedServerState,
-    sid_hex: &str,
-) -> Result<()> {
-    let hello = match recv_filesync_msg(rx).await? {
-        FileSyncMessage::Hello(h) => h,
-        other => bail!("expected FileSync Hello, got {other:?}"),
-    };
-    let profile = hello.profile;
-    profile.validate()?;
-
-    let manifest = compute_manifest_with_profile(src_path, profile)
-        .with_context(|| format!("compute manifest for {}", src_path.display()))?;
-
-    transport
-        .send_frame(Frame::FileSyncMsg {
-            channel_id,
-            payload: FileSyncMessage::Manifest(FileSyncManifest {
-                manifest: manifest.clone(),
-            })
-            .encode(),
-        })
-        .await?;
-
-    let need = match recv_filesync_msg(rx).await? {
-        FileSyncMessage::NeedChunks(n) => n,
-        other => bail!("expected FileSync NeedChunks, got {other:?}"),
-    };
-
-    let mut bytes_sent = 0u64;
-    for idx in &need.missing_chunks {
-        let meta = manifest
-            .chunks
-            .get(*idx as usize)
-            .ok_or_else(|| anyhow!("invalid requested chunk index {idx}"))?;
-        let data = read_chunk_from_file(src_path, meta)?;
-        bytes_sent += data.len() as u64;
-        let msg = FileSyncMessage::Chunk(FileSyncChunk {
-            index: meta.index,
-            offset: meta.offset,
-            hash: meta.hash,
-            data,
-        });
-        transport
-            .send_frame(Frame::FileSyncMsg {
-                channel_id,
-                payload: msg.encode(),
-            })
-            .await?;
-    }
-
-    let complete = FileSyncMessage::Complete(FileSyncComplete {
-        total_hash: manifest.total_hash,
-        total_bytes: manifest.file_size,
-        bytes_transferred: bytes_sent,
-        chunks_reused: (manifest.chunks.len() as u32)
-            .saturating_sub(need.missing_chunks.len() as u32),
-        chunks_sent: need.missing_chunks.len() as u32,
-    });
-    transport
-        .send_frame(Frame::FileSyncMsg {
-            channel_id,
-            payload: complete.encode(),
-        })
-        .await?;
-
-    shared.record_audit(AuditEvent::FileTransfer {
-        session_id: sid_hex.to_owned(),
-        direction: "download".into(),
-        path: src_path.to_string_lossy().into_owned(),
-        bytes: manifest.file_size,
-        sha256_hex: hex::encode(manifest.total_hash),
-    });
-
-    Ok(())
+    crate::file_sync::handle_file_sync_channel(channel_id, target, rx, transport, shared, sid_hex)
+        .await;
 }
 
 // ============================================================================

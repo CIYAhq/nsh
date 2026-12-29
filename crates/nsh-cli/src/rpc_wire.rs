@@ -21,7 +21,7 @@ use nsh_pty::{
     KernelPtyFlags, Osc133Zone as PtyOsc133Zone, PtyStateSnapshot, ShadowDelta,
     ShadowEntry as PtyShadowEntry, VtModeFlags,
 };
-use nsh_transport::AgileSessionClient;
+use nsh_transport::{AcceptedBulkStream, AgileSessionClient, BulkStreamHeader};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
@@ -656,6 +656,34 @@ impl ClientSessionMux {
     /// Send an L5.5 control/application frame.
     pub async fn send_frame(&self, frame: Frame) -> Result<()> {
         Ok(self.client.send_frame(frame).await?)
+    }
+
+    /// Pipelined send: queues an L5.5 frame without waiting for per-frame `oneshot` acks.
+    pub async fn send_frame_pipelined(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        Ok(self.client.send_frame_pipelined(frame, tier).await?)
+    }
+
+    /// Returns `true` if the active carrier is QUIC and supports raw dedicated bulk streams.
+    #[inline]
+    pub fn has_quic_bulk(&self) -> bool {
+        self.client.has_quic_bulk()
+    }
+
+    /// Opens a dedicated raw bidirectional QUIC bulk stream (`STREAM_TAG_BULK = 0x02`) on the
+    /// active QUIC carrier.
+    pub async fn open_bulk_stream(&self, header: &BulkStreamHeader) -> Result<AcceptedBulkStream> {
+        let (send, recv) = self.client.open_bulk_stream(header).await?;
+        Ok(AcceptedBulkStream::from_streams(*header, send, recv))
+    }
+
+    /// Opens a raw bidirectional QUIC bulk stream using parallel multi-connection striping:
+    /// stripe 0 reuses the warm primary QUIC carrier (0 ms cold start), while stripes `> 0`
+    /// open dedicated parallel QUIC connections (with seamless fallback to the primary carrier).
+    pub async fn open_parallel_bulk_stream(
+        &self,
+        header: &BulkStreamHeader,
+    ) -> Result<AcceptedBulkStream> {
+        Ok(self.client.open_parallel_bulk_stream(header).await?)
     }
 
     /// Send an unreliable RFC 9221 / RFC 9297 datagram.

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
 use crate::scheduler::QosTier;
-use crate::varint::{decode_varint, encode_varint, read_varint};
+use crate::varint::{decode_varint, encode_varint, read_varint, varint_len};
 
 /// Current NSH L5.5 wire protocol version.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -366,25 +366,129 @@ impl Frame {
     ///
     /// Returns the total number of bytes written.
     pub fn encode(&self, buf: &mut impl BufMut) -> Result<usize> {
-        let mut payload = BytesMut::new();
-        self.encode_payload(&mut payload)?;
-        if payload.len() > MAX_FRAME_LEN {
-            return Err(ProtocolError::FrameTooLarge {
-                len: payload.len(),
-                max: MAX_FRAME_LEN,
-            });
+        match self {
+            Frame::ChannelData {
+                channel_id,
+                offset,
+                data,
+            } => {
+                let ch_len = varint_len(*channel_id)?;
+                let off_len = varint_len(*offset)?;
+                let payload_len = ch_len
+                    .checked_add(off_len)
+                    .and_then(|n| n.checked_add(data.len()))
+                    .ok_or(ProtocolError::FrameTooLarge {
+                        len: usize::MAX,
+                        max: MAX_FRAME_LEN,
+                    })?;
+                if payload_len > MAX_FRAME_LEN {
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: payload_len,
+                        max: MAX_FRAME_LEN,
+                    });
+                }
+                let mut written = 0usize;
+                written += encode_varint(FRAME_CHANNEL_DATA, buf)?;
+                written += encode_varint(payload_len as u64, buf)?;
+                written += encode_varint(*channel_id, buf)?;
+                written += encode_varint(*offset, buf)?;
+                buf.put_slice(data);
+                written += data.len();
+                Ok(written)
+            }
+            Frame::FileSyncMsg {
+                channel_id,
+                payload,
+            } => {
+                let ch_len = varint_len(*channel_id)?;
+                let payload_len =
+                    ch_len
+                        .checked_add(payload.len())
+                        .ok_or(ProtocolError::FrameTooLarge {
+                            len: usize::MAX,
+                            max: MAX_FRAME_LEN,
+                        })?;
+                if payload_len > MAX_FRAME_LEN {
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: payload_len,
+                        max: MAX_FRAME_LEN,
+                    });
+                }
+                let mut written = 0usize;
+                written += encode_varint(FRAME_FILE_SYNC_MSG, buf)?;
+                written += encode_varint(payload_len as u64, buf)?;
+                written += encode_varint(*channel_id, buf)?;
+                buf.put_slice(payload);
+                written += payload.len();
+                Ok(written)
+            }
+            _ => {
+                let mut payload = BytesMut::new();
+                self.encode_payload(&mut payload)?;
+                if payload.len() > MAX_FRAME_LEN {
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: payload.len(),
+                        max: MAX_FRAME_LEN,
+                    });
+                }
+                let mut written = 0usize;
+                written += encode_varint(self.frame_type(), buf)?;
+                written += encode_varint(payload.len() as u64, buf)?;
+                buf.put_slice(&payload);
+                written += payload.len();
+                Ok(written)
+            }
         }
-        let mut written = 0usize;
-        written += encode_varint(self.frame_type(), buf)?;
-        written += encode_varint(payload.len() as u64, buf)?;
-        buf.put_slice(&payload);
-        written += payload.len();
-        Ok(written)
     }
 
     /// Encodes this frame into a newly allocated [`Bytes`] buffer.
     pub fn encode_to_bytes(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::new();
+        let cap = match self {
+            Frame::ChannelData {
+                channel_id,
+                offset,
+                data,
+            } => {
+                let ch_len = varint_len(*channel_id)?;
+                let off_len = varint_len(*offset)?;
+                let payload_len = ch_len
+                    .checked_add(off_len)
+                    .and_then(|n| n.checked_add(data.len()))
+                    .ok_or(ProtocolError::FrameTooLarge {
+                        len: usize::MAX,
+                        max: MAX_FRAME_LEN,
+                    })?;
+                if payload_len > MAX_FRAME_LEN {
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: payload_len,
+                        max: MAX_FRAME_LEN,
+                    });
+                }
+                varint_len(FRAME_CHANNEL_DATA)? + varint_len(payload_len as u64)? + payload_len
+            }
+            Frame::FileSyncMsg {
+                channel_id,
+                payload,
+            } => {
+                let ch_len = varint_len(*channel_id)?;
+                let payload_len =
+                    ch_len
+                        .checked_add(payload.len())
+                        .ok_or(ProtocolError::FrameTooLarge {
+                            len: usize::MAX,
+                            max: MAX_FRAME_LEN,
+                        })?;
+                if payload_len > MAX_FRAME_LEN {
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: payload_len,
+                        max: MAX_FRAME_LEN,
+                    });
+                }
+                varint_len(FRAME_FILE_SYNC_MSG)? + varint_len(payload_len as u64)? + payload_len
+            }
+            _ => 64,
+        };
+        let mut buf = BytesMut::with_capacity(cap);
         self.encode(&mut buf)?;
         Ok(buf.freeze())
     }
@@ -420,14 +524,74 @@ impl Frame {
 
     /// Streaming frame decoder: returns `Ok(None)` when `buf` contains an incomplete frame,
     /// `Ok(Some(frame))` after advancing `buf` when complete, or `Err` on protocol error.
+    ///
+    /// For hot bulk variants (`ChannelData` and `FileSyncMsg`), slices payload bytes zero-copy
+    /// directly out of `buf` via `split_to(...).freeze()`.
     pub fn try_decode(buf: &mut BytesMut) -> Result<Option<Self>> {
-        match Self::decode(buf) {
-            Ok((frame, consumed)) => {
-                buf.advance(consumed);
+        let (frame_type, type_len) = match decode_varint(buf) {
+            Ok(v) => v,
+            Err(ProtocolError::UnexpectedEof) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let (payload_len_u64, len_len) = match decode_varint(&buf[type_len..]) {
+            Ok(v) => v,
+            Err(ProtocolError::UnexpectedEof) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let payload_len =
+            usize::try_from(payload_len_u64).map_err(|_| ProtocolError::FrameTooLarge {
+                len: usize::MAX,
+                max: MAX_FRAME_LEN,
+            })?;
+        if payload_len > MAX_FRAME_LEN {
+            return Err(ProtocolError::FrameTooLarge {
+                len: payload_len,
+                max: MAX_FRAME_LEN,
+            });
+        }
+        let header_len = type_len + len_len;
+        let total_len = header_len
+            .checked_add(payload_len)
+            .ok_or(ProtocolError::FrameTooLarge {
+                len: usize::MAX,
+                max: MAX_FRAME_LEN,
+            })?;
+        if buf.len() < total_len {
+            return Ok(None);
+        }
+
+        match frame_type {
+            FRAME_CHANNEL_DATA => {
+                let payload = &buf[header_len..total_len];
+                let (channel_id, ch_len) = decode_varint(payload)?;
+                let (offset, off_len) = decode_varint(&payload[ch_len..])?;
+                let prefix_len = header_len + ch_len + off_len;
+                let data_len = total_len - prefix_len;
+                buf.advance(prefix_len);
+                let data = buf.split_to(data_len).freeze();
+                Ok(Some(Frame::ChannelData {
+                    channel_id,
+                    offset,
+                    data,
+                }))
+            }
+            FRAME_FILE_SYNC_MSG => {
+                let payload = &buf[header_len..total_len];
+                let (channel_id, ch_len) = decode_varint(payload)?;
+                let prefix_len = header_len + ch_len;
+                let data_len = total_len - prefix_len;
+                buf.advance(prefix_len);
+                let payload = buf.split_to(data_len).freeze();
+                Ok(Some(Frame::FileSyncMsg {
+                    channel_id,
+                    payload,
+                }))
+            }
+            _ => {
+                let frame = Self::decode_payload(frame_type, &buf[header_len..total_len])?;
+                buf.advance(total_len);
                 Ok(Some(frame))
             }
-            Err(ProtocolError::UnexpectedEof) => Ok(None),
-            Err(err) => Err(err),
         }
     }
 
@@ -1028,7 +1192,16 @@ impl Capsule {
 
     /// Encodes this capsule into a newly allocated [`Bytes`].
     pub fn encode_to_bytes(&self) -> Result<Bytes> {
-        let mut buf = BytesMut::new();
+        if self.value.len() > MAX_FRAME_LEN {
+            return Err(ProtocolError::FrameTooLarge {
+                len: self.value.len(),
+                max: MAX_FRAME_LEN,
+            });
+        }
+        let cap = varint_len(self.capsule_type)?
+            + varint_len(self.value.len() as u64)?
+            + self.value.len();
+        let mut buf = BytesMut::with_capacity(cap);
         self.encode(&mut buf)?;
         Ok(buf.freeze())
     }
@@ -1069,14 +1242,43 @@ impl Capsule {
 
     /// Streaming capsule decoder: returns `Ok(None)` when incomplete, `Ok(Some(capsule))` when ready.
     pub fn try_decode(buf: &mut BytesMut) -> Result<Option<Self>> {
-        match Self::decode(buf) {
-            Ok((cap, consumed)) => {
-                buf.advance(consumed);
-                Ok(Some(cap))
-            }
-            Err(ProtocolError::UnexpectedEof) => Ok(None),
-            Err(err) => Err(err),
+        let (capsule_type, type_len) = match decode_varint(buf) {
+            Ok(v) => v,
+            Err(ProtocolError::UnexpectedEof) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let (val_len_u64, len_len) = match decode_varint(&buf[type_len..]) {
+            Ok(v) => v,
+            Err(ProtocolError::UnexpectedEof) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let val_len =
+            usize::try_from(val_len_u64).map_err(|_| ProtocolError::FrameTooLarge {
+                len: usize::MAX,
+                max: MAX_FRAME_LEN,
+            })?;
+        if val_len > MAX_FRAME_LEN {
+            return Err(ProtocolError::FrameTooLarge {
+                len: val_len,
+                max: MAX_FRAME_LEN,
+            });
         }
+        let header_len = type_len + len_len;
+        let total_len = header_len
+            .checked_add(val_len)
+            .ok_or(ProtocolError::FrameTooLarge {
+                len: usize::MAX,
+                max: MAX_FRAME_LEN,
+            })?;
+        if buf.len() < total_len {
+            return Ok(None);
+        }
+        buf.advance(header_len);
+        let value = buf.split_to(val_len).freeze();
+        Ok(Some(Self {
+            capsule_type,
+            value,
+        }))
     }
 }
 
@@ -1581,6 +1783,37 @@ mod tests {
                 max: MAX_FRAME_LEN
             })
         );
+    }
+
+    #[test]
+    fn zero_copy_encode_and_try_decode_channel_data_and_file_sync() {
+        let data_payload = Bytes::from(vec![0xABu8; 256 * 1024]);
+        let sync_payload = Bytes::from(vec![0xCDu8; 512 * 1024]);
+
+        let f1 = Frame::ChannelData {
+            channel_id: 42,
+            offset: 1_048_576,
+            data: data_payload.clone(),
+        };
+        let f2 = Frame::FileSyncMsg {
+            channel_id: 99,
+            payload: sync_payload.clone(),
+        };
+
+        let b1 = f1.encode_to_bytes().unwrap();
+        let b2 = f2.encode_to_bytes().unwrap();
+
+        let mut stream = BytesMut::with_capacity(b1.len() + b2.len());
+        stream.extend_from_slice(&b1);
+        stream.extend_from_slice(&b2);
+
+        let dec1 = Frame::try_decode(&mut stream).unwrap().unwrap();
+        let dec2 = Frame::try_decode(&mut stream).unwrap().unwrap();
+        assert!(Frame::try_decode(&mut stream).unwrap().is_none());
+        assert!(stream.is_empty());
+
+        assert_eq!(dec1, f1);
+        assert_eq!(dec2, f2);
     }
 
     #[test]

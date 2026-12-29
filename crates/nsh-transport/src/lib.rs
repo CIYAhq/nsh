@@ -29,8 +29,9 @@ pub use impairment::{
     ImpairmentConfig, ImpairmentStats, TcpImpairmentProxy, UdpImpairmentProxy,
 };
 pub use quic::{
-    QUIC_ALPN, QuicCarrier, QuicClient, QuicServer, QuicTransportOptions,
-    build_quic_transport_config,
+    AcceptedBulkStream, BULK_STREAM_HEADER_LEN, BULK_STREAM_PRIORITY, BulkStreamHeader,
+    BulkTransferHub, DEFAULT_CUBIC_INITIAL_WINDOW, IncomingQuic, QUIC_ALPN, QuicCarrier,
+    QuicClient, QuicServer, QuicTransportOptions, STREAM_TAG_BULK, build_quic_transport_config,
 };
 pub use stdio::StdioCarrier;
 
@@ -877,6 +878,263 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(server.total_accepted_sessions(), 1);
+        srv_sess.close().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dedicated_quic_bulk_streams_auth_and_high_bdp_zero_false_migration() {
+        let identity = HostIdentity::generate(&["localhost"]).expect("host identity");
+        let server = AgileServer::bind(localhost_ephemeral(), localhost_ephemeral(), &identity)
+            .await
+            .expect("bind agile server");
+
+        // 80 ms RTT (40 ms one-way) UDP proxy with zero loss.
+        let udp_cfg = Arc::new(RwLock::new(ImpairmentConfig {
+            one_way_delay_ms: 40,
+            ..Default::default()
+        }));
+        let udp_proxy = UdpImpairmentProxy::start(server.quic_addr(), Arc::clone(&udp_cfg))
+            .await
+            .expect("start udp proxy");
+
+        let mut cfg = AgileConfig::new(
+            udp_proxy.local_addr(),
+            server.h2_addr(),
+            "localhost",
+            Some(identity.fingerprint().to_owned()),
+        );
+        cfg.hev3_delay_ms = 500;
+        cfg.grayhole_probe_interval_ms = 150;
+        cfg.grayhole_timeout_ms = 600;
+
+        let client = AgileSessionClient::connect(cfg)
+            .await
+            .expect("connect on QUIC over 80 ms RTT");
+        assert!(client.has_quic_bulk());
+        let srv_sess = server.accept_session().await.expect("accept session");
+        assert!(srv_sess.has_quic_bulk());
+
+        // 1. Register a bulk transfer on the server.
+        let transfer_id = 0x1122_3344_5566_7788u64;
+        let token = [0xA5u8; 16];
+        let mut bulk_rx = srv_sess
+            .register_bulk_transfer(transfer_id, token)
+            .await
+            .expect("register bulk transfer");
+
+        // 2. Unauthorized bulk stream (wrong token) must be rejected/reset by server!
+        let bad_header = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 0,
+            flags: 0,
+            stream_token: [0x00u8; 16],
+        };
+        let (mut bad_send, mut bad_recv) = client
+            .open_bulk_stream(&bad_header)
+            .await
+            .expect("open bad bulk stream");
+        let _ = bad_send.finish();
+        let bad_read = tokio::time::timeout(Duration::from_secs(2), bad_recv.read_to_end(64))
+            .await
+            .expect("bad stream must be reset promptly");
+        assert!(bad_read.is_err(), "unauthorized bulk stream must be reset");
+
+        // 3. Valid bulk stream transfers 4 MiB over 80 ms RTT with ZERO false migrations!
+        let good_header = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 1,
+            flags: 0x0001,
+            stream_token: token,
+        };
+        let (mut bulk_send, _bulk_recv) = client
+            .open_bulk_stream(&good_header)
+            .await
+            .expect("open valid bulk stream");
+
+        let accepted = tokio::time::timeout(Duration::from_secs(3), bulk_rx.recv())
+            .await
+            .expect("accept bulk stream timeout")
+            .expect("accepted bulk stream");
+        assert_eq!(accepted.header, good_header);
+
+        let payload_len = 4 * 1024 * 1024usize;
+        let chunk = Bytes::from(vec![0x5Au8; 64 * 1024]);
+        let send_task = tokio::spawn(async move {
+            for _ in 0..(payload_len / (64 * 1024)) {
+                bulk_send.write_chunk(chunk.clone()).await.unwrap();
+            }
+            bulk_send.finish().unwrap();
+        });
+
+        let mut srv_recv = accepted.recv;
+        let mut total_rx = 0usize;
+        while let Some(c) = srv_recv.read_chunk(256 * 1024, true).await.unwrap() {
+            total_rx += c.bytes.len();
+        }
+        send_task.await.unwrap();
+        assert_eq!(total_rx, payload_len);
+
+        // Verify ZERO false grayhole/blackhole migrations occurred during the 80 ms RTT bulk burst!
+        let stats = client.stats().await;
+        assert_eq!(stats.active_carrier, CarrierKind::Quic);
+        assert_eq!(stats.migrations_to_h2, 0);
+
+        // 4. Verify pipelined frames work cleanly on QUIC too.
+        client
+            .send_frame_pipelined(
+                Frame::FileSyncMsg {
+                    channel_id: 7,
+                    payload: Bytes::from_static(b"pipelined-bulk-msg"),
+                },
+                QosTier::Tier5Background,
+            )
+            .await
+            .unwrap();
+        let rx_pipe = tokio::time::timeout(Duration::from_secs(2), srv_sess.recv_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rx_pipe,
+            Frame::FileSyncMsg {
+                channel_id: 7,
+                payload: Bytes::from_static(b"pipelined-bulk-msg"),
+            }
+        );
+
+        srv_sess.unregister_bulk_transfer(transfer_id).await;
+        client.close().await;
+        srv_sess.close().await;
+        udp_proxy.shutdown();
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn parallel_multi_connection_bulk_stream_auth_and_isolation() {
+        let identity = HostIdentity::generate(&["localhost"]).expect("host identity");
+        let server = AgileServer::bind(localhost_ephemeral(), localhost_ephemeral(), &identity)
+            .await
+            .expect("bind agile server");
+
+        let cfg = AgileConfig::new(
+            server.quic_addr(),
+            server.h2_addr(),
+            "localhost",
+            Some(identity.fingerprint().to_owned()),
+        );
+        let client = AgileSessionClient::connect(cfg)
+            .await
+            .expect("connect primary agile session");
+        let srv_sess = server.accept_session().await.expect("accept session");
+
+        let transfer_id = 0xDEAD_BEEF_CAFE_0001u64;
+        let token = [0x7Bu8; 16];
+        let mut bulk_rx = srv_sess
+            .register_bulk_transfer(transfer_id, token)
+            .await
+            .expect("register bulk transfer in server-wide hub");
+
+        // 1. Invalid token on a dedicated parallel bulk connection MUST be rejected with 401
+        //    and MUST NOT affect the primary session!
+        let bad_hdr = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 1,
+            flags: 0,
+            stream_token: [0x11u8; 16],
+        };
+        let mut bad_stream = QuicClient::connect_bulk_stream(
+            server.quic_addr(),
+            "localhost",
+            Some(identity.fingerprint()),
+            &bad_hdr,
+            &QuicTransportOptions::default(),
+        )
+        .await
+        .expect("connect dedicated bulk stream with bad token");
+        let _ = bad_stream.send.finish();
+        let bad_read = tokio::time::timeout(Duration::from_secs(2), bad_stream.recv.read_to_end(64))
+            .await
+            .expect("unauthorized dedicated bulk connection must fail promptly");
+        assert!(
+            bad_read.is_err(),
+            "unauthorized dedicated bulk connection must be reset/closed with 401"
+        );
+        drop(bad_stream);
+
+        // 2. Stripe 0 (primary warm QUIC carrier) + Stripe 1 (dedicated parallel QUIC connection)
+        //    both authenticate and deliver payloads concurrently into the server-wide hub!
+        let hdr0 = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 0,
+            flags: 0,
+            stream_token: token,
+        };
+        let hdr1 = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 1,
+            flags: 0,
+            stream_token: token,
+        };
+        let (s0_res, s1_res) = tokio::join!(
+            client.open_parallel_bulk_stream(&hdr0),
+            client.open_parallel_bulk_stream(&hdr1),
+        );
+        let mut s0 = s0_res.expect("open stripe 0 on primary carrier");
+        let mut s1 = s1_res.expect("open stripe 1 on dedicated QUIC connection");
+        assert!(
+            s0.dedicated_connection().is_none(),
+            "stripe 0 must reuse the warm primary QUIC carrier"
+        );
+        assert!(
+            s1.dedicated_connection().is_some(),
+            "stripe 1 must open a dedicated parallel QUIC connection"
+        );
+
+        s0.send.write_all(b"payload-stripe-0-primary").await.unwrap();
+        s0.send.finish().unwrap();
+        s1.send
+            .write_all(b"payload-stripe-1-dedicated-conn")
+            .await
+            .unwrap();
+        s1.send.finish().unwrap();
+
+        let mut received = std::collections::HashMap::new();
+        for _ in 0..2 {
+            let mut acc = tokio::time::timeout(Duration::from_secs(3), bulk_rx.recv())
+                .await
+                .expect("accept parallel bulk stripe timeout")
+                .expect("accepted bulk stripe");
+            let data = acc.recv.read_to_end(1024).await.unwrap();
+            received.insert(acc.header.stripe_idx, (data, acc.dedicated_connection().is_some()));
+        }
+        assert_eq!(
+            received.get(&0),
+            Some(&(b"payload-stripe-0-primary".to_vec(), false))
+        );
+        assert_eq!(
+            received.get(&1),
+            Some(&(b"payload-stripe-1-dedicated-conn".to_vec(), true))
+        );
+
+        // Keep client bulk handles alive until server has received everything, then drop.
+        drop(s0);
+        drop(s1);
+
+        // 3. Primary session remains completely healthy and unaffected!
+        let check_frame = Frame::FileSyncMsg {
+            channel_id: 42,
+            payload: Bytes::from_static(b"primary-session-still-healthy"),
+        };
+        client.send_frame(check_frame.clone()).await.unwrap();
+        let rx_check = tokio::time::timeout(Duration::from_secs(2), srv_sess.recv_frame())
+            .await
+            .expect("primary session frame timeout")
+            .unwrap();
+        assert_eq!(rx_check, check_frame);
+
+        srv_sess.unregister_bulk_transfer(transfer_id).await;
+        client.close().await;
         srv_sess.close().await;
         server.shutdown();
     }

@@ -7,6 +7,7 @@ pub mod bootstrap;
 pub mod delta;
 pub mod forward;
 pub mod ssh_config;
+pub mod stream_io;
 
 use thiserror::Error;
 

@@ -513,51 +513,128 @@ impl<T> QosScheduler<T> {
         }
 
         // 2. Weighted DRR across Tiers 1..=5
-        let any_eligible = self.drr_queues.iter().enumerate().any(|(idx, q)| {
-            q.front().is_some_and(|item| {
+        let mut non_empty_count = 0usize;
+        let mut eligible_count = 0usize;
+        let mut sole_eligible_idx = 0usize;
+        for (idx, q) in self.drr_queues.iter().enumerate() {
+            if let Some(item) = q.front() {
+                non_empty_count += 1;
                 let tier = Self::tier_from_drr_index(idx);
-                self.can_spend_credit(tier, item.wire_len)
-            })
-        });
-        if !any_eligible {
+                if self.can_spend_credit(tier, item.wire_len) {
+                    eligible_count += 1;
+                    sole_eligible_idx = idx;
+                }
+            }
+        }
+        if eligible_count == 0 {
             return None;
         }
 
+        // O(1) fast path when only one DRR queue is non-empty (e.g. solo Tier-5 bulk transfer)
+        // or only one DRR queue is currently eligible to spend connection credit.
+        if non_empty_count == 1 || eligible_count == 1 {
+            let idx = sole_eligible_idx;
+            if non_empty_count == 1 {
+                for (i, d) in self.drr_deficits.iter_mut().enumerate() {
+                    if i != idx {
+                        *d = 0;
+                    }
+                }
+            }
+            self.drr_cursor = idx;
+            let front_len = self.drr_queues[idx].front()?.wire_len;
+            if !self.cursor_credited {
+                self.drr_deficits[idx] =
+                    self.drr_deficits[idx].saturating_add(self.config.drr_quanta[idx]);
+                self.cursor_credited = true;
+            }
+            if front_len > self.drr_deficits[idx] {
+                self.drr_deficits[idx] = front_len;
+            }
+            let item = self.drr_queues[idx].pop_front()?;
+            self.drr_deficits[idx] -= front_len;
+            self.conn_credit = self.conn_credit.saturating_sub(front_len as u64);
+            if self.drr_queues[idx].is_empty() || self.drr_deficits[idx] == 0 {
+                if self.drr_queues[idx].is_empty() {
+                    self.drr_deficits[idx] = 0;
+                }
+                self.cursor_credited = false;
+                self.drr_cursor = (idx + 1) % 5;
+            }
+            return Some(item);
+        }
+
+        // Multiple eligible DRR queues: run at most one full revolution of 5 slots; if no queue
+        // can yet satisfy its front item, fast-forward all eligible queues by the exact minimum
+        // number of full rounds needed so the next revolution dequeues in O(1) while preserving
+        // exact weighted DRR fairness ratios.
+        let mut steps_since_skip = 0usize;
         loop {
             let idx = self.drr_cursor;
             if self.drr_queues[idx].is_empty() {
                 self.drr_deficits[idx] = 0;
                 self.cursor_credited = false;
                 self.drr_cursor = (idx + 1) % 5;
-                continue;
-            }
-
-            let tier = Self::tier_from_drr_index(idx);
-            let front_len = self.drr_queues[idx].front()?.wire_len;
-            if !self.can_spend_credit(tier, front_len) {
-                self.cursor_credited = false;
-                self.drr_cursor = (idx + 1) % 5;
-                continue;
-            }
-
-            if !self.cursor_credited {
-                self.drr_deficits[idx] = self.drr_deficits[idx].saturating_add(self.config.drr_quanta[idx]);
-                self.cursor_credited = true;
-            }
-
-            if front_len <= self.drr_deficits[idx] {
-                let item = self.drr_queues[idx].pop_front()?;
-                self.drr_deficits[idx] -= front_len;
-                self.conn_credit = self.conn_credit.saturating_sub(front_len as u64);
-                if self.drr_queues[idx].is_empty() {
-                    self.drr_deficits[idx] = 0;
+                steps_since_skip += 1;
+            } else {
+                let tier = Self::tier_from_drr_index(idx);
+                let front_len = self.drr_queues[idx].front()?.wire_len;
+                if !self.can_spend_credit(tier, front_len) {
                     self.cursor_credited = false;
                     self.drr_cursor = (idx + 1) % 5;
+                    steps_since_skip += 1;
+                } else {
+                    if !self.cursor_credited {
+                        self.drr_deficits[idx] =
+                            self.drr_deficits[idx].saturating_add(self.config.drr_quanta[idx]);
+                        self.cursor_credited = true;
+                    }
+
+                    if front_len <= self.drr_deficits[idx] {
+                        let item = self.drr_queues[idx].pop_front()?;
+                        self.drr_deficits[idx] -= front_len;
+                        self.conn_credit = self.conn_credit.saturating_sub(front_len as u64);
+                        if self.drr_queues[idx].is_empty() {
+                            self.drr_deficits[idx] = 0;
+                            self.cursor_credited = false;
+                            self.drr_cursor = (idx + 1) % 5;
+                        }
+                        return Some(item);
+                    } else {
+                        self.cursor_credited = false;
+                        self.drr_cursor = (idx + 1) % 5;
+                        steps_since_skip += 1;
+                    }
                 }
-                return Some(item);
-            } else {
-                self.cursor_credited = false;
-                self.drr_cursor = (idx + 1) % 5;
+            }
+
+            if steps_since_skip >= 5 {
+                let mut min_rounds = usize::MAX;
+                for (q_idx, q) in self.drr_queues.iter().enumerate() {
+                    if let Some(item) = q.front() {
+                        let tier = Self::tier_from_drr_index(q_idx);
+                        if self.can_spend_credit(tier, item.wire_len) {
+                            let quantum = self.config.drr_quanta[q_idx].max(1);
+                            let needed = item.wire_len.saturating_sub(self.drr_deficits[q_idx]);
+                            let rounds = needed.div_ceil(quantum);
+                            min_rounds = min_rounds.min(rounds);
+                        }
+                    }
+                }
+                let skip_rounds = min_rounds.saturating_sub(1);
+                if skip_rounds > 0 && min_rounds != usize::MAX {
+                    for (q_idx, q) in self.drr_queues.iter().enumerate() {
+                        if let Some(item) = q.front() {
+                            let tier = Self::tier_from_drr_index(q_idx);
+                            if self.can_spend_credit(tier, item.wire_len) {
+                                let quantum = self.config.drr_quanta[q_idx].max(1);
+                                self.drr_deficits[q_idx] = self.drr_deficits[q_idx]
+                                    .saturating_add(skip_rounds.saturating_mul(quantum));
+                            }
+                        }
+                    }
+                }
+                steps_since_skip = 0;
             }
         }
     }
@@ -772,5 +849,36 @@ mod tests {
             assert_eq!(tier.rfc9218_urgency(), urgency);
         }
         assert_eq!(QosTier::try_from(6), Err(ProtocolError::UnknownQosTier(6)));
+    }
+
+    #[test]
+    fn solo_tier5_large_chunk_fast_forwards_in_o1_and_multi_tier_large_preserves_ratio() {
+        let mut sched = QosScheduler::<u8>::default();
+        // Solo Tier 5 with 100 x 16 MiB chunks: would take ~1.6M spin iterations without O(1) fast-forward.
+        for _ in 0..100 {
+            sched.enqueue(Some(5), QosTier::Tier5Background, 16 * 1024 * 1024, 5);
+        }
+        for _ in 0..100 {
+            assert_eq!(sched.dequeue(0).unwrap().payload, 5);
+        }
+        assert!(sched.dequeue(0).is_none());
+
+        // Multi-tier large chunks (64 KiB each): Tier 1 (16 KiB quantum) vs Tier 5 (1 KiB quantum)
+        // must preserve exact 16:1 ratio while skipping empty rounds in O(1).
+        for _ in 0..32 {
+            sched.enqueue(Some(1), QosTier::Tier1InteractivePty, 64 * 1024, 1);
+            sched.enqueue(Some(5), QosTier::Tier5Background, 64 * 1024, 5);
+        }
+        let mut t1 = 0usize;
+        let mut t5 = 0usize;
+        for _ in 0..17 {
+            if sched.dequeue(0).unwrap().payload == 1 {
+                t1 += 1;
+            } else {
+                t5 += 1;
+            }
+        }
+        assert_eq!(t1, 16);
+        assert_eq!(t5, 1);
     }
 }

@@ -654,20 +654,25 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
 
             let spec = TargetSpec::parse(&target_str, &conn.to_overrides())?;
             let mux = connect_required(&spec).await?;
+            let t0 = std::time::Instant::now();
             let stats = if is_upload {
                 run_file_copy(mux.clone(), &local_path, &remote_path, true, profile).await?
             } else {
                 run_file_copy(mux.clone(), &remote_path, &local_path, false, profile).await?
             };
+            let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
             mux.close().await;
 
             if json {
                 println!("{}", serde_json::to_string(&stats)?);
             } else {
+                let mb_s = (stats.total_bytes as f64 / 1_000_000.0) / elapsed;
                 println!(
-                    "transferred {} / {} bytes ({} chunks sent, {} reused, {:.1}% delta savings)",
+                    "transferred {} / {} bytes in {:.2}s ({:.1} MB/s; {} blocks sent, {} reused, {:.1}% wire savings)",
                     stats.bytes_transferred,
                     stats.total_bytes,
+                    elapsed,
+                    mb_s,
                     stats.chunks_sent,
                     stats.chunks_reused,
                     stats.savings_pct

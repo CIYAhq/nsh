@@ -144,7 +144,7 @@ struct OutboundCapsuleCmd {
     channel_id: Option<u64>,
     tier: QosTier,
     encoded: Bytes,
-    ack: oneshot::Sender<Result<()>>,
+    ack: Option<oneshot::Sender<Result<()>>>,
 }
 
 struct H2CapsuleInner {
@@ -196,8 +196,8 @@ impl H2CapsuleCarrier {
         let bytes_recv = Arc::new(AtomicU64::new(0));
         let closed = Arc::new(AtomicBool::new(false));
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCapsuleCmd>(256);
-        let (frame_tx, frame_rx) = mpsc::channel::<Result<Frame>>(256);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCapsuleCmd>(1024);
+        let (frame_tx, frame_rx) = mpsc::channel::<Result<Frame>>(1024);
         let (dgram_tx, dgram_rx) = mpsc::channel::<Result<Bytes>>(256);
 
         tokio::spawn(h2_writer_task(
@@ -268,7 +268,7 @@ impl H2CapsuleCarrier {
             channel_id: frame.channel_id(),
             tier,
             encoded,
-            ack: ack_tx,
+            ack: Some(ack_tx),
         };
         self.inner
             .tx
@@ -276,6 +276,28 @@ impl H2CapsuleCarrier {
             .await
             .map_err(|_| TransportError::Closed)?;
         ack_rx.await.map_err(|_| TransportError::Closed)?
+    }
+
+    /// Pipelined send: queues an RFC 9297 capsule into the H2 stream writer without waiting
+    /// for a per-frame `oneshot` acknowledgement.
+    pub async fn send_frame_pipelined(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        if self.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let capsule = Capsule::from_frame(&frame)?;
+        let encoded = capsule.encode_to_bytes()?;
+        let cmd = OutboundCapsuleCmd {
+            channel_id: frame.channel_id(),
+            tier,
+            encoded,
+            ack: None,
+        };
+        self.inner
+            .tx
+            .send(cmd)
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        Ok(())
     }
 
     /// Receives the next NSH frame decoded from incoming RFC 9297 capsules.
@@ -299,7 +321,7 @@ impl H2CapsuleCarrier {
             channel_id: None,
             tier: QosTier::Tier0Control,
             encoded,
-            ack: ack_tx,
+            ack: Some(ack_tx),
         };
         self.inner
             .tx
@@ -374,7 +396,7 @@ async fn h2_writer_task(
     bytes_sent: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
 ) {
-    let mut scheduler: QosScheduler<(Bytes, oneshot::Sender<Result<()>>)> =
+    let mut scheduler: QosScheduler<(Bytes, Option<oneshot::Sender<Result<()>>>)> =
         QosScheduler::new(SchedulerConfig::default());
     let start = Instant::now();
 
@@ -405,13 +427,19 @@ async fn h2_writer_task(
         match write_h2_chunked(&mut send, encoded).await {
             Ok(()) => {
                 bytes_sent.fetch_add(len, Ordering::Relaxed);
-                let _ = ack.send(Ok(()));
+                if let Some(ack_tx) = ack {
+                    let _ = ack_tx.send(Ok(()));
+                }
             }
             Err(err) => {
                 closed.store(true, Ordering::Relaxed);
-                let _ = ack.send(Err(err));
+                if let Some(ack_tx) = ack {
+                    let _ = ack_tx.send(Err(err));
+                }
                 while let Some(rem) = scheduler.dequeue(start.elapsed().as_millis() as u64) {
-                    let _ = rem.payload.1.send(Err(TransportError::Closed));
+                    if let Some(ack_tx) = rem.payload.1 {
+                        let _ = ack_tx.send(Err(TransportError::Closed));
+                    }
                 }
                 break;
             }
@@ -428,7 +456,7 @@ async fn h2_reader_task(
     bytes_recv: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
 ) {
-    let mut buf = BytesMut::with_capacity(8192);
+    let mut buf = BytesMut::with_capacity(256 * 1024);
 
     while let Some(next) = recv.data().await {
         match next {
@@ -436,6 +464,9 @@ async fn h2_reader_task(
                 let len = chunk.len();
                 bytes_recv.fetch_add(len as u64, Ordering::Relaxed);
                 let _ = recv.flow_control().release_capacity(len);
+                if buf.is_empty() && buf.capacity() < len {
+                    buf = BytesMut::with_capacity(len.max(256 * 1024));
+                }
                 buf.extend_from_slice(&chunk);
 
                 loop {
@@ -552,8 +583,10 @@ impl H2CapsuleServer {
 
         let mut h2_conn = h2::server::Builder::new()
             .enable_connect_protocol()
-            .initial_window_size(1024 * 1024)
-            .initial_connection_window_size(2 * 1024 * 1024)
+            .initial_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
+            .max_frame_size(256 * 1024)
+            .max_send_buffer_size(4 * 1024 * 1024)
             .handshake(io)
             .await?;
 
@@ -651,8 +684,10 @@ impl H2CapsuleClient {
 
         let (send_request, h2_conn) = h2::client::Builder::new()
             .enable_push(false)
-            .initial_window_size(1024 * 1024)
-            .initial_connection_window_size(2 * 1024 * 1024)
+            .initial_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
+            .max_frame_size(256 * 1024)
+            .max_send_buffer_size(4 * 1024 * 1024)
             .handshake(io)
             .await?;
 

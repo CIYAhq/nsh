@@ -19,13 +19,31 @@ use fastcdc::v2020::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Protocol version for the NSH FastCDC file-sync wire protocol.
+/// Protocol version for the NSH FastCDC file-sync wire protocol (v1).
 pub const FILE_SYNC_PROTOCOL_VERSION: u16 = 1;
 
-/// Maximum wire string / manifest / chunk sizes to defend against malformed frames.
+/// Protocol version 2 supporting zero-bloat streaming, adaptive Zstd, and parallel QUIC bulk stripes.
+pub const FILE_SYNC_PROTOCOL_V2: u16 = 2;
+
+/// Capability flag: peer supports adaptive Zstd block/chunk compression.
+pub const SYNC_FLAG_ZSTD: u32 = 1 << 0;
+
+/// Capability flag: peer supports raw QUIC bulk stripe streams.
+pub const SYNC_FLAG_QUIC_BULK: u32 = 1 << 1;
+
+/// Transfer mode: fixed-block zero-bloat streaming transfer.
+pub const SYNC_MODE_STREAM: u8 = 0;
+
+/// Transfer mode: FastCDC content-defined delta transfer.
+pub const SYNC_MODE_DELTA: u8 = 1;
+
+/// Maximum wire string / manifest / chunk / bitmap sizes to defend against malformed frames.
 const MAX_WIRE_PATH_LEN: usize = 64 * 1024;
 const MAX_WIRE_CHUNKS: usize = 4_000_000;
 const MAX_WIRE_CHUNK_DATA: usize = MAXIMUM_MAX;
+const MAX_WIRE_BITMAP_LEN: usize = 4 * 1024 * 1024;
+const MAX_WIRE_STREAM_PAYLOAD: usize = crate::stream_io::MAX_STREAM_BLOCK_SIZE as usize + 65_536;
+const MAX_WIRE_CHUNK_V2_PAYLOAD: usize = MAX_WIRE_CHUNK_DATA + 65_536;
 
 /// Monotonic counter for generating collision-free atomic temp file names.
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -258,24 +276,37 @@ pub fn compute_manifest_from_bytes(
     })
 }
 
+/// Read a single chunk from an already-open [`File`] using positional I/O
+/// ([`crate::stream_io::read_exact_at`]), avoiding repeated `File::open` syscalls.
+///
+/// Optionally verifies that the chunk's BLAKE3 digest matches `meta.hash`.
+pub fn read_chunk_from_open_file(
+    file: &File,
+    meta: &ChunkMeta,
+    verify_hash: bool,
+) -> Result<Vec<u8>, DeltaError> {
+    let mut buf = vec![0u8; meta.length as usize];
+    crate::stream_io::read_exact_at(file, &mut buf, meta.offset)?;
+    if verify_hash {
+        let actual = *blake3::hash(&buf).as_bytes();
+        if actual != meta.hash {
+            return Err(DeltaError::ChunkHashMismatch {
+                index: meta.index,
+                expected: hex::encode(meta.hash),
+                actual: hex::encode(actual),
+            });
+        }
+    }
+    Ok(buf)
+}
+
 /// Read and verify a single chunk from a source file according to its [`ChunkMeta`].
 pub fn read_chunk_from_file(
     path: impl AsRef<Path>,
     meta: &ChunkMeta,
 ) -> Result<Vec<u8>, DeltaError> {
-    let mut file = File::open(path.as_ref())?;
-    file.seek(SeekFrom::Start(meta.offset))?;
-    let mut buf = vec![0u8; meta.length as usize];
-    file.read_exact(&mut buf)?;
-    let actual = *blake3::hash(&buf).as_bytes();
-    if actual != meta.hash {
-        return Err(DeltaError::ChunkHashMismatch {
-            index: meta.index,
-            expected: hex::encode(meta.hash),
-            actual: hex::encode(actual),
-        });
-    }
-    Ok(buf)
+    let file = File::open(path.as_ref())?;
+    read_chunk_from_open_file(&file, meta, true)
 }
 
 /// Compute an exact delta and resumption plan.
@@ -646,7 +677,22 @@ pub struct FileSyncComplete {
     pub chunks_sent: u32,
 }
 
-/// Tagged envelope of all compact binary FileSync wire messages.
+mod bytes_serde {
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+        let v = Vec::<u8>::deserialize(deserializer)?;
+        Ok(Bytes::from(v))
+    }
+}
+
+/// Tagged envelope of all compact binary FileSync wire messages (v1 tags `0x01..=0x05`,
+/// v2 tags `0x10..=0x14`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileSyncMessage {
     Hello(FileSyncHello),
@@ -654,6 +700,56 @@ pub enum FileSyncMessage {
     NeedChunks(FileSyncNeedChunks),
     Chunk(FileSyncChunk),
     Complete(FileSyncComplete),
+    /// Protocol v2 handshake advertising quick signature, capabilities, and optional resume bitmap.
+    HelloV2 {
+        protocol_version: u16,
+        flags: u32,
+        file_path: String,
+        file_size: u64,
+        block_size: u32,
+        profile: ChunkProfile,
+        quick_sig: [u8; 32],
+        dst_exists_hint: u8,
+        have_bitmap: Vec<u8>,
+    },
+    /// Protocol v2 mode negotiation response selecting Stream (`0`) or Delta (`1`) mode and
+    /// optional parallel QUIC bulk stripe parameters.
+    ModeSelect {
+        mode: u8,
+        flags: u32,
+        file_size: u64,
+        block_size: u32,
+        quick_sig: [u8; 32],
+        have_bitmap: Vec<u8>,
+        transfer_id: u64,
+        stream_token: [u8; 16],
+        stripe_count: u16,
+    },
+    /// Protocol v2 fixed-size streaming block with codec tag (`CODEC_RAW` / `CODEC_ZSTD`).
+    StreamBlock {
+        block_index: u32,
+        offset: u64,
+        raw_len: u32,
+        codec: u8,
+        #[serde(with = "bytes_serde")]
+        payload: Bytes,
+    },
+    /// Protocol v2 end-of-stream integrity digest and transfer accounting.
+    StreamEnd {
+        total_hash: [u8; 32],
+        total_bytes: u64,
+        wire_bytes_sent: u64,
+    },
+    /// Protocol v2 FastCDC delta chunk with codec tag (`CODEC_RAW` / `CODEC_ZSTD`).
+    ChunkV2 {
+        index: u32,
+        offset: u64,
+        raw_len: u32,
+        codec: u8,
+        hash: [u8; 32],
+        #[serde(with = "bytes_serde")]
+        payload: Bytes,
+    },
 }
 
 const TAG_HELLO: u8 = 0x01;
@@ -661,6 +757,12 @@ const TAG_MANIFEST: u8 = 0x02;
 const TAG_NEED_CHUNKS: u8 = 0x03;
 const TAG_CHUNK: u8 = 0x04;
 const TAG_COMPLETE: u8 = 0x05;
+
+const TAG_HELLO_V2: u8 = 0x10;
+const TAG_MODE_SELECT: u8 = 0x11;
+const TAG_STREAM_BLOCK: u8 = 0x12;
+const TAG_STREAM_END: u8 = 0x13;
+const TAG_CHUNK_V2: u8 = 0x14;
 
 impl FileSyncMessage {
     /// Encode this wire message into a compact binary buffer.
@@ -724,6 +826,105 @@ impl FileSyncMessage {
                 dst.put_u64(msg.bytes_transferred);
                 dst.put_u32(msg.chunks_reused);
                 dst.put_u32(msg.chunks_sent);
+            }
+            FileSyncMessage::HelloV2 {
+                protocol_version,
+                flags,
+                file_path,
+                file_size,
+                block_size,
+                profile,
+                quick_sig,
+                dst_exists_hint,
+                have_bitmap,
+            } => {
+                let path_bytes = file_path.as_bytes();
+                dst.reserve(
+                    1 + 2 + 4 + 4 + path_bytes.len() + 8 + 4 + 12 + 32 + 1 + 4 + have_bitmap.len(),
+                );
+                dst.put_u8(TAG_HELLO_V2);
+                dst.put_u16(*protocol_version);
+                dst.put_u32(*flags);
+                dst.put_u32(path_bytes.len() as u32);
+                dst.put_slice(path_bytes);
+                dst.put_u64(*file_size);
+                dst.put_u32(*block_size);
+                dst.put_u32(profile.min_size as u32);
+                dst.put_u32(profile.avg_size as u32);
+                dst.put_u32(profile.max_size as u32);
+                dst.put_slice(quick_sig);
+                dst.put_u8(*dst_exists_hint);
+                dst.put_u32(have_bitmap.len() as u32);
+                dst.put_slice(have_bitmap);
+            }
+            FileSyncMessage::ModeSelect {
+                mode,
+                flags,
+                file_size,
+                block_size,
+                quick_sig,
+                have_bitmap,
+                transfer_id,
+                stream_token,
+                stripe_count,
+            } => {
+                dst.reserve(1 + 1 + 4 + 8 + 4 + 32 + 4 + have_bitmap.len() + 8 + 16 + 2);
+                dst.put_u8(TAG_MODE_SELECT);
+                dst.put_u8(*mode);
+                dst.put_u32(*flags);
+                dst.put_u64(*file_size);
+                dst.put_u32(*block_size);
+                dst.put_slice(quick_sig);
+                dst.put_u32(have_bitmap.len() as u32);
+                dst.put_slice(have_bitmap);
+                dst.put_u64(*transfer_id);
+                dst.put_slice(stream_token);
+                dst.put_u16(*stripe_count);
+            }
+            FileSyncMessage::StreamBlock {
+                block_index,
+                offset,
+                raw_len,
+                codec,
+                payload,
+            } => {
+                dst.reserve(1 + 4 + 8 + 4 + 1 + 4 + payload.len());
+                dst.put_u8(TAG_STREAM_BLOCK);
+                dst.put_u32(*block_index);
+                dst.put_u64(*offset);
+                dst.put_u32(*raw_len);
+                dst.put_u8(*codec);
+                dst.put_u32(payload.len() as u32);
+                dst.put_slice(payload);
+            }
+            FileSyncMessage::StreamEnd {
+                total_hash,
+                total_bytes,
+                wire_bytes_sent,
+            } => {
+                dst.reserve(1 + 32 + 8 + 8);
+                dst.put_u8(TAG_STREAM_END);
+                dst.put_slice(total_hash);
+                dst.put_u64(*total_bytes);
+                dst.put_u64(*wire_bytes_sent);
+            }
+            FileSyncMessage::ChunkV2 {
+                index,
+                offset,
+                raw_len,
+                codec,
+                hash,
+                payload,
+            } => {
+                dst.reserve(1 + 4 + 8 + 4 + 1 + 32 + 4 + payload.len());
+                dst.put_u8(TAG_CHUNK_V2);
+                dst.put_u32(*index);
+                dst.put_u64(*offset);
+                dst.put_u32(*raw_len);
+                dst.put_u8(*codec);
+                dst.put_slice(hash);
+                dst.put_u32(payload.len() as u32);
+                dst.put_slice(payload);
             }
         }
     }
@@ -857,6 +1058,171 @@ impl FileSyncMessage {
                     chunks_sent,
                 }))
             }
+            TAG_HELLO_V2 => {
+                ensure_remaining(src, 2 + 4 + 4)?;
+                let protocol_version = src.get_u16();
+                let flags = src.get_u32();
+                let path_len = src.get_u32() as usize;
+                if path_len > MAX_WIRE_PATH_LEN {
+                    return Err(DeltaError::WireDecode("HelloV2 file_path exceeds limit".into()));
+                }
+                ensure_remaining(src, path_len + 8 + 4 + 12 + 32 + 1 + 4)?;
+                let file_path = std::str::from_utf8(&src[..path_len])
+                    .map_err(|e| DeltaError::WireDecode(format!("invalid UTF-8 path: {e}")))?
+                    .to_owned();
+                src.advance(path_len);
+                let file_size = src.get_u64();
+                let block_size = src.get_u32();
+                validate_wire_block_size(block_size)?;
+                let profile = ChunkProfile {
+                    min_size: src.get_u32() as usize,
+                    avg_size: src.get_u32() as usize,
+                    max_size: src.get_u32() as usize,
+                };
+                profile.validate()?;
+                let quick_sig = read_hash32(src)?;
+                let dst_exists_hint = src.get_u8();
+                let bitmap_len = src.get_u32() as usize;
+                if bitmap_len > MAX_WIRE_BITMAP_LEN {
+                    return Err(DeltaError::WireDecode(
+                        "HelloV2 have_bitmap exceeds limit".into(),
+                    ));
+                }
+                ensure_remaining(src, bitmap_len)?;
+                let have_bitmap = src[..bitmap_len].to_vec();
+                src.advance(bitmap_len);
+                Ok(FileSyncMessage::HelloV2 {
+                    protocol_version,
+                    flags,
+                    file_path,
+                    file_size,
+                    block_size,
+                    profile,
+                    quick_sig,
+                    dst_exists_hint,
+                    have_bitmap,
+                })
+            }
+            TAG_MODE_SELECT => {
+                ensure_remaining(src, 1 + 4 + 8 + 4 + 32 + 4)?;
+                let mode = src.get_u8();
+                if mode != SYNC_MODE_STREAM && mode != SYNC_MODE_DELTA {
+                    return Err(DeltaError::WireDecode(format!(
+                        "invalid ModeSelect mode {mode}"
+                    )));
+                }
+                let flags = src.get_u32();
+                let file_size = src.get_u64();
+                let block_size = src.get_u32();
+                validate_wire_block_size(block_size)?;
+                let quick_sig = read_hash32(src)?;
+                let bitmap_len = src.get_u32() as usize;
+                if bitmap_len > MAX_WIRE_BITMAP_LEN {
+                    return Err(DeltaError::WireDecode(
+                        "ModeSelect have_bitmap exceeds limit".into(),
+                    ));
+                }
+                ensure_remaining(src, bitmap_len + 8 + 16 + 2)?;
+                let have_bitmap = src[..bitmap_len].to_vec();
+                src.advance(bitmap_len);
+                let transfer_id = src.get_u64();
+                let mut stream_token = [0u8; 16];
+                stream_token.copy_from_slice(&src[..16]);
+                src.advance(16);
+                let stripe_count = src.get_u16();
+                Ok(FileSyncMessage::ModeSelect {
+                    mode,
+                    flags,
+                    file_size,
+                    block_size,
+                    quick_sig,
+                    have_bitmap,
+                    transfer_id,
+                    stream_token,
+                    stripe_count,
+                })
+            }
+            TAG_STREAM_BLOCK => {
+                ensure_remaining(src, 4 + 8 + 4 + 1 + 4)?;
+                let block_index = src.get_u32();
+                let offset = src.get_u64();
+                let raw_len = src.get_u32();
+                if raw_len > crate::stream_io::MAX_STREAM_BLOCK_SIZE {
+                    return Err(DeltaError::WireDecode(format!(
+                        "StreamBlock raw_len {raw_len} exceeds MAX_STREAM_BLOCK_SIZE"
+                    )));
+                }
+                let codec = src.get_u8();
+                validate_wire_codec(codec)?;
+                let payload_len = src.get_u32() as usize;
+                if payload_len > MAX_WIRE_STREAM_PAYLOAD {
+                    return Err(DeltaError::WireDecode(
+                        "StreamBlock payload exceeds max limit".into(),
+                    ));
+                }
+                if codec == crate::stream_io::CODEC_RAW && payload_len != raw_len as usize {
+                    return Err(DeltaError::WireDecode(format!(
+                        "StreamBlock raw payload length {payload_len} != raw_len {raw_len}"
+                    )));
+                }
+                ensure_remaining(src, payload_len)?;
+                let payload = Bytes::copy_from_slice(&src[..payload_len]);
+                src.advance(payload_len);
+                Ok(FileSyncMessage::StreamBlock {
+                    block_index,
+                    offset,
+                    raw_len,
+                    codec,
+                    payload,
+                })
+            }
+            TAG_STREAM_END => {
+                ensure_remaining(src, 32 + 8 + 8)?;
+                let total_hash = read_hash32(src)?;
+                let total_bytes = src.get_u64();
+                let wire_bytes_sent = src.get_u64();
+                Ok(FileSyncMessage::StreamEnd {
+                    total_hash,
+                    total_bytes,
+                    wire_bytes_sent,
+                })
+            }
+            TAG_CHUNK_V2 => {
+                ensure_remaining(src, 4 + 8 + 4 + 1 + 32 + 4)?;
+                let index = src.get_u32();
+                let offset = src.get_u64();
+                let raw_len = src.get_u32();
+                if raw_len as usize > MAX_WIRE_CHUNK_DATA {
+                    return Err(DeltaError::WireDecode(format!(
+                        "ChunkV2 raw_len {raw_len} exceeds MAX_WIRE_CHUNK_DATA"
+                    )));
+                }
+                let codec = src.get_u8();
+                validate_wire_codec(codec)?;
+                let hash = read_hash32(src)?;
+                let payload_len = src.get_u32() as usize;
+                if payload_len > MAX_WIRE_CHUNK_V2_PAYLOAD {
+                    return Err(DeltaError::WireDecode(
+                        "ChunkV2 payload exceeds max limit".into(),
+                    ));
+                }
+                if codec == crate::stream_io::CODEC_RAW && payload_len != raw_len as usize {
+                    return Err(DeltaError::WireDecode(format!(
+                        "ChunkV2 raw payload length {payload_len} != raw_len {raw_len}"
+                    )));
+                }
+                ensure_remaining(src, payload_len)?;
+                let payload = Bytes::copy_from_slice(&src[..payload_len]);
+                src.advance(payload_len);
+                Ok(FileSyncMessage::ChunkV2 {
+                    index,
+                    offset,
+                    raw_len,
+                    codec,
+                    hash,
+                    payload,
+                })
+            }
             other => Err(DeltaError::WireDecode(format!(
                 "unknown FileSyncMessage tag 0x{other:02x}"
             ))),
@@ -880,6 +1246,31 @@ fn read_hash32(src: &mut &[u8]) -> Result<[u8; 32], DeltaError> {
     hash.copy_from_slice(&src[..32]);
     src.advance(32);
     Ok(hash)
+}
+
+fn validate_wire_block_size(block_size: u32) -> Result<(), DeltaError> {
+    if block_size == 0 {
+        return Ok(());
+    }
+    let chunk_len = blake3::CHUNK_LEN as u32;
+    if block_size < chunk_len
+        || block_size > crate::stream_io::MAX_STREAM_BLOCK_SIZE
+        || !block_size.is_power_of_two()
+    {
+        return Err(DeltaError::WireDecode(format!(
+            "invalid wire block_size {block_size}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_wire_codec(codec: u8) -> Result<(), DeltaError> {
+    if codec != crate::stream_io::CODEC_RAW && codec != crate::stream_io::CODEC_ZSTD {
+        return Err(DeltaError::WireDecode(format!(
+            "unsupported wire codec {codec}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1165,5 +1556,103 @@ mod tests {
         assert_eq!(fs::read(&dst_path).unwrap(), b"");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_v2_messages_roundtrip_and_bounds_validation() {
+        let messages = vec![
+            FileSyncMessage::HelloV2 {
+                protocol_version: FILE_SYNC_PROTOCOL_V2,
+                flags: SYNC_FLAG_ZSTD | SYNC_FLAG_QUIC_BULK,
+                file_path: "/var/backups/dataset.tar".into(),
+                file_size: 10 * 1024 * 1024 * 1024,
+                block_size: crate::stream_io::STREAM_BLOCK_SIZE,
+                profile: ChunkProfile::DEFAULT,
+                quick_sig: [0x11; 32],
+                dst_exists_hint: 1,
+                have_bitmap: vec![0xFF, 0x0F, 0xA5],
+            },
+            FileSyncMessage::ModeSelect {
+                mode: SYNC_MODE_STREAM,
+                flags: SYNC_FLAG_ZSTD | SYNC_FLAG_QUIC_BULK,
+                file_size: 10 * 1024 * 1024 * 1024,
+                block_size: crate::stream_io::STREAM_BLOCK_SIZE,
+                quick_sig: [0x22; 32],
+                have_bitmap: vec![0x01, 0x02],
+                transfer_id: 0xDEAD_BEEF_1234_5678,
+                stream_token: [0x33; 16],
+                stripe_count: 4,
+            },
+            FileSyncMessage::StreamBlock {
+                block_index: 9,
+                offset: 9 * 1024 * 1024,
+                raw_len: 1024 * 1024,
+                codec: crate::stream_io::CODEC_ZSTD,
+                payload: Bytes::from_static(b"compressed-block-payload"),
+            },
+            FileSyncMessage::StreamEnd {
+                total_hash: [0x44; 32],
+                total_bytes: 123_456_789,
+                wire_bytes_sent: 45_678_901,
+            },
+            FileSyncMessage::ChunkV2 {
+                index: 12,
+                offset: 3_145_728,
+                raw_len: 65_536,
+                codec: crate::stream_io::CODEC_ZSTD,
+                hash: [0x55; 32],
+                payload: Bytes::from_static(b"compressed-delta-chunk"),
+            },
+        ];
+
+        for msg in &messages {
+            let encoded = msg.encode();
+            let decoded = FileSyncMessage::decode(&encoded).unwrap();
+            assert_eq!(&decoded, msg);
+        }
+
+        // Verify strict bounds validation rejects invalid mode, invalid codec, and oversized raw_len.
+        let bad_mode = FileSyncMessage::ModeSelect {
+            mode: 99,
+            flags: 0,
+            file_size: 1024,
+            block_size: crate::stream_io::STREAM_BLOCK_SIZE,
+            quick_sig: [0; 32],
+            have_bitmap: Vec::new(),
+            transfer_id: 1,
+            stream_token: [0; 16],
+            stripe_count: 1,
+        }
+        .encode();
+        assert!(matches!(
+            FileSyncMessage::decode(&bad_mode),
+            Err(DeltaError::WireDecode(_))
+        ));
+
+        let bad_codec = FileSyncMessage::StreamBlock {
+            block_index: 0,
+            offset: 0,
+            raw_len: 1024,
+            codec: 7,
+            payload: Bytes::from_static(b"abc"),
+        }
+        .encode();
+        assert!(matches!(
+            FileSyncMessage::decode(&bad_codec),
+            Err(DeltaError::WireDecode(_))
+        ));
+
+        let bad_raw_len = FileSyncMessage::StreamBlock {
+            block_index: 0,
+            offset: 0,
+            raw_len: crate::stream_io::MAX_STREAM_BLOCK_SIZE + 1,
+            codec: crate::stream_io::CODEC_ZSTD,
+            payload: Bytes::from_static(b"abc"),
+        }
+        .encode();
+        assert!(matches!(
+            FileSyncMessage::decode(&bad_raw_len),
+            Err(DeltaError::WireDecode(_))
+        ));
     }
 }
