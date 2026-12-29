@@ -427,13 +427,13 @@ impl ServerPty {
         }
 
         if flush_output {
-            // Flush output buffer immediately as required; fall back to slave on macOS ENOTTY
-            // and ignore EIO if slave already exited.
-            match tcflush(self.master.as_fd(), FlushArg::TCOFLUSH) {
+            // Flush both PTY read/write queues immediately so stale flood output waiting in
+            // master_fd is discarded on SIGINT; fall back to slave on macOS ENOTTY and ignore EIO.
+            match tcflush(self.master.as_fd(), FlushArg::TCIOFLUSH) {
                 Ok(()) | Err(nix::errno::Errno::EIO) => {}
                 Err(nix::errno::Errno::ENOTTY) => {
                     if let Some(slave) = self.open_slave_transient() {
-                        let _ = tcflush(slave.as_fd(), FlushArg::TCOFLUSH);
+                        let _ = tcflush(slave.as_fd(), FlushArg::TCIOFLUSH);
                     }
                 }
                 Err(e) => return Err(PtyError::Nix(e)),

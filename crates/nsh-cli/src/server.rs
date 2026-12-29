@@ -25,7 +25,7 @@ use nsh_crypto::{
     AuditChain, AuditEntry, AuditEvent, HostIdentity, PqRatchetState, RekeyOffer,
     generate_session_id,
 };
-use nsh_proto::{ChannelKind, Frame, KeystrokeDeduplicator, PROTOCOL_VERSION, QosTier};
+use nsh_proto::{ChannelKind, Frame, PROTOCOL_VERSION, QosTier};
 use nsh_pty::{
     AdaptiveFloodCoalescer, DEFAULT_MAX_CWD_ENTRIES, FloodAction, PassiveVtObserver,
     PtyReadEvent, ScrollbackRingLog, ServerPty, build_shadow_delta,
@@ -1039,10 +1039,11 @@ async fn handle_pty_channel(
                                 });
 
                                 let mut coal = out_coal.lock().await;
-                                let (action, priority_chunk) = if in_post_interrupt {
-                                    // Post-SIGINT priority window: deliver fresh shell prompt bytes
-                                    // immediately via priority-100 control stream (PtyCoalescedSnapshot),
-                                    // bypassing any stale pre-SIGINT packets still draining on data_send!
+                                let (action, priority_chunk) = if in_post_interrupt && chunk.len() <= 512 {
+                                    // Post-SIGINT priority window (small interactive prompt / command
+                                    // replies <= 512 B only — never large flood chunks!): deliver
+                                    // immediately via priority-100 control stream + OOB datagram,
+                                    // bypassing any stale pre-SIGINT packets draining on data_send!
                                     let _ = coal.on_pty_output(chunk.clone(), &obs, Instant::now());
                                     let _ = coal.on_client_ack(cur_seq, &obs);
                                     (FloodAction::Suppress, Some(chunk))
@@ -1182,8 +1183,12 @@ async fn handle_pty_channel(
     });
 
     // Input & OOB signal handler loop.
-    let mut dedup = KeystrokeDeduplicator::new();
+    // Exact monotonic L5.5 byte offset already written to `pty_writer`. Deduplicates
+    // redundant `KeystrokeShadow` datagrams against reliable `ChannelData` in BOTH arrival orders
+    // (datagram-first under packet loss OR stream-first normally) with zero duplicate execution.
+    let mut pty_in_offset: u64 = 0;
     let mut last_sigint: Option<Instant> = None;
+    let mut last_sigint_seq: u16 = 0;
     let mut output_done = output_task;
 
     loop {
@@ -1196,14 +1201,19 @@ async fn handle_pty_channel(
                     break;
                 };
                 match frame {
-                    Frame::ChannelData { data, .. } => {
-                        let seq = input_ack_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                        dedup.record_seq(seq);
-                        if pty_writer.write_all(&data).await.is_err() {
-                            break;
-                        }
-                        if data.contains(&b'\r') || data.contains(&b'\n') {
-                            echo_epoch.fetch_add(1, Ordering::Relaxed);
+                    Frame::ChannelData { offset, data, .. } => {
+                        let end = offset.saturating_add(data.len() as u64);
+                        if end > pty_in_offset {
+                            let skip = pty_in_offset.saturating_sub(offset) as usize;
+                            let fresh = &data[skip..];
+                            if pty_writer.write_all(fresh).await.is_err() {
+                                break;
+                            }
+                            pty_in_offset = end;
+                            input_ack_seq.fetch_add(1, Ordering::Relaxed);
+                            if fresh.contains(&b'\r') || fresh.contains(&b'\n') {
+                                echo_epoch.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                     Frame::KeystrokeShadow {
@@ -1211,11 +1221,30 @@ async fn handle_pty_channel(
                         strokes,
                         ..
                     } => {
-                        for (seq, stroke) in dedup.accept_shadow(base_input_seq, &strokes) {
-                            input_ack_seq.fetch_max(seq, Ordering::Relaxed);
-                            if pty_writer.write_all(&stroke).await.is_err() {
+                        let mut cur = base_input_seq;
+                        let mut write_failed = false;
+                        for stroke in &strokes {
+                            let next = cur.saturating_add(stroke.len() as u64);
+                            if cur <= pty_in_offset && next > pty_in_offset {
+                                let skip = (pty_in_offset - cur) as usize;
+                                let fresh = &stroke[skip..];
+                                if pty_writer.write_all(fresh).await.is_err() {
+                                    write_failed = true;
+                                    break;
+                                }
+                                pty_in_offset = next;
+                                input_ack_seq.fetch_add(1, Ordering::Relaxed);
+                                if fresh.contains(&b'\r') || fresh.contains(&b'\n') {
+                                    echo_epoch.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else if cur > pty_in_offset {
+                                // Never apply out-of-order bytes ahead of an earlier gap.
                                 break;
                             }
+                            cur = next;
+                        }
+                        if write_failed {
+                            break;
                         }
                     }
                     Frame::ChannelAck { ack_offset, .. } => {
@@ -1244,14 +1273,49 @@ async fn handle_pty_channel(
                             reg_entry.cols.store(c as u64, Ordering::Relaxed);
                         } else if signal == libc::SIGINT as u8 {
                             // Deduplicate redundant RFC 9221 datagram + Stream-0 SIGINT arrivals.
+                            // Clients tag all redundant copies of one Ctrl-C press with a non-zero
+                            // sequence number in `xpixel` so even multi-RTT Stream-0 retransmits
+                            // are 100% suppressed while rapid intentional double-Ctrl-C passes.
                             let now = Instant::now();
-                            if last_sigint.is_some_and(|t| now.duration_since(t) < Duration::from_millis(80)) {
+                            if xpixel != 0 {
+                                if xpixel == last_sigint_seq {
+                                    continue;
+                                }
+                                last_sigint_seq = xpixel;
+                            } else if last_sigint
+                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(80))
+                            {
                                 continue;
                             }
                             last_sigint = Some(now);
-                            *post_interrupt_until.lock().await =
-                                Some(now + Duration::from_millis(200));
-                            let _ = pty.send_oob_signal(Signal::SIGINT, true);
+                            // Probe kernel PTY state:
+                            // - `!ISIG` (raw-mode apps like vim/emacs/tmux): deliver literal 0x03.
+                            // - `ISIG && fg_is_shell`: write 0x03 through `pty_writer` so the kernel
+                            //   TTY line discipline (`n_tty`) clears any partial canonical input line
+                            //   (e.g., abandoned typed text) and delivers SIGINT cleanly to the shell.
+                            // - `ISIG && !fg_is_shell` (runaway foreground child flood): fire OOB
+                            //   `killpg(SIGINT)` + `TCIOFLUSH` immediately and open a brief 250 ms
+                            //   priority-100 bypass window so the returned shell prompt beats any
+                            //   stale flood packets still draining on `data_send`.
+                            let ks_opt = pty.probe_kernel_state().ok();
+                            let isig_enabled = ks_opt
+                                .as_ref()
+                                .map(|ks| ks.flags.contains(nsh_pty::KernelPtyFlags::ISIG))
+                                .unwrap_or(true);
+                            let fg_is_shell = ks_opt.as_ref().is_some_and(|ks| ks.fg_is_shell);
+
+                            input_ack_seq.fetch_add(1, Ordering::Relaxed);
+                            if !isig_enabled {
+                                let _ = pty_writer.write_all(&[0x03]).await;
+                                continue;
+                            }
+                            if fg_is_shell {
+                                let _ = pty_writer.write_all(&[0x03]).await;
+                            } else {
+                                *post_interrupt_until.lock().await =
+                                    Some(now + Duration::from_secs(2));
+                                let _ = pty.send_oob_signal(Signal::SIGINT, true);
+                            }
                             let ep = echo_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                             let resume_opt = {
                                 let obs = observer.lock().await;

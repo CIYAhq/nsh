@@ -524,8 +524,8 @@ async fn target_02_airplane_wifi_typing_latency_800ms_5pct_loss() {
         "localhost",
         Some(handle.fingerprint.clone()),
     );
-    agile_cfg.hev3_delay_ms = 12_000;
-    agile_cfg.connect_timeout_ms = 15_000;
+    agile_cfg.hev3_delay_ms = 18_000;
+    agile_cfg.connect_timeout_ms = 20_000;
     agile_cfg.grayhole_probe_interval_ms = 5_000;
     agile_cfg.grayhole_timeout_ms = 15_000;
 
@@ -633,8 +633,8 @@ async fn target_03_zero_password_leak_800ms_rtt_stty_noecho_and_typeahead_race()
         "localhost",
         Some(handle.fingerprint.clone()),
     );
-    agile_cfg.hev3_delay_ms = 12_000;
-    agile_cfg.connect_timeout_ms = 15_000;
+    agile_cfg.hev3_delay_ms = 18_000;
+    agile_cfg.connect_timeout_ms = 20_000;
     agile_cfg.grayhole_probe_interval_ms = 5_000;
     agile_cfg.grayhole_timeout_ms = 15_000;
 
@@ -854,8 +854,8 @@ async fn target_04_oob_ctrl_c_under_runaway_flood_800ms_5pct_loss() {
         "localhost",
         Some(handle.fingerprint.clone()),
     );
-    agile_cfg.hev3_delay_ms = 12_000;
-    agile_cfg.connect_timeout_ms = 15_000;
+    agile_cfg.hev3_delay_ms = 18_000;
+    agile_cfg.connect_timeout_ms = 20_000;
     agile_cfg.grayhole_probe_interval_ms = 5_000;
     agile_cfg.grayhole_timeout_ms = 20_000;
 

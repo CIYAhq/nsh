@@ -44,9 +44,9 @@ const STREAM_TAG_CTRL: u8 = 0x01;
 
 const CTRL_STREAM_PRIORITY: i32 = 100;
 const DATA_STREAM_PRIORITY: i32 = 0;
-/// Default CUBIC initial congestion window (64 KiB; avoids blasting 4 MB into a 1.6 MB Wi-Fi BDP
-/// in 2 RTTs while still ramping cleanly via slow start).
-pub const DEFAULT_CUBIC_INITIAL_WINDOW: u64 = 64 * 1024;
+/// Default CUBIC initial congestion window (128 KiB: balances gentle slow-start on 20 MB/s
+/// Wi-Fi links with snappy responsiveness on 800 ms RTT / 5% loss links).
+pub const DEFAULT_CUBIC_INITIAL_WINDOW: u64 = 128 * 1024;
 
 /// Descending UDP socket buffer size ladder applied safely across Linux, macOS, and BSD.
 pub(crate) const UDP_SOCKET_BUF_LADDER: &[usize] = &[

@@ -480,6 +480,7 @@ where
     let mut recent_strokes: VecDeque<(u64, Bytes)> = VecDeque::with_capacity(8);
     let mut recent_snapshots: VecDeque<(u64, u64)> = VecDeque::with_capacity(32);
     let mut last_ack_seq: u64 = 0;
+    let mut sigint_seq: u16 = 0;
 
     let mut cur_rows = initial_rows;
     let mut cur_cols = initial_cols;
@@ -515,13 +516,25 @@ where
                         let now = Instant::now();
 
                         // 1. OOB Ctrl-C fast path (redundant RFC 9221 Datagrams + Stream 0 PtySignal).
+                        // Do NOT also send duplicate `0x03` over ChannelData: if `data_send` suffers
+                        // packet loss, a late retransmitted `0x03` would arrive after the prompt
+                        // returned and abort the user's next command. The server writes `0x03`
+                        // directly to the PTY when `!ISIG` (raw-mode apps like vim/emacs).
                         if raw_in == [0x03] {
+                            // Tag all redundant copies (2x RFC 9221 datagram + Stream-0 reliable)
+                            // with a non-zero monotonic sequence in `xpixel` so a late Stream-0
+                            // retransmit on high-RTT lossy links is 100% deduplicated while rapid
+                            // intentional double-Ctrl-C presses always execute.
+                            sigint_seq = sigint_seq.wrapping_add(1);
+                            if sigint_seq == 0 {
+                                sigint_seq = 1;
+                            }
                             let sig_frame = Frame::PtySignal {
                                 channel_id,
                                 signal: libc::SIGINT as u8,
                                 rows: cur_rows,
                                 cols: cur_cols,
-                                xpixel: 0,
+                                xpixel: sigint_seq,
                                 ypixel: 0,
                             };
                             if let Ok(encoded) = sig_frame.encode_to_bytes() {
@@ -534,7 +547,6 @@ where
                                 stdout.write_all(&pred.overlay_ansi).await?;
                                 stdout.flush().await?;
                             }
-                            let _ = mux.send_channel_data(channel_id, Bytes::from(pred.wire_bytes)).await;
                             continue;
                         }
 
@@ -563,18 +575,26 @@ where
                             stdout.flush().await?;
                         }
                         let wire = Bytes::from(pred.wire_bytes);
-                        let _ = mux.send_channel_data(channel_id, wire.clone()).await;
-
-                        // Maintain a compact 4-stroke redundant KeystrokeShadow datagram window.
-                        if wire.len() <= 64 {
+                        if let Ok(offset) = mux.send_channel_data(channel_id, wire.clone()).await
+                            && wire.len() <= 64
+                        {
+                            // Maintain a strictly contiguous 4-stroke redundant KeystrokeShadow
+                            // datagram window indexed by exact L5.5 byte offset so the server can
+                            // deduplicate early-arriving datagrams against retransmitted ChannelData
+                            // with zero duplicates and zero out-of-order writes.
+                            if let Some((back_off, back_bytes)) = recent_strokes.back()
+                                && back_off.saturating_add(back_bytes.len() as u64) != offset
+                            {
+                                recent_strokes.clear();
+                            }
                             if recent_strokes.len() >= 4 {
                                 recent_strokes.pop_front();
                             }
-                            recent_strokes.push_back((pred.input_seq, wire));
-                            if let Some(&(base_seq, _)) = recent_strokes.front() {
+                            recent_strokes.push_back((offset, wire));
+                            if let Some(&(base_offset, _)) = recent_strokes.front() {
                                 let shadow_frame = Frame::KeystrokeShadow {
                                     channel_id,
-                                    base_input_seq: base_seq,
+                                    base_input_seq: base_offset,
                                     strokes: recent_strokes.iter().map(|(_, b)| b.clone()).collect(),
                                 };
                                 if let Ok(enc) = shadow_frame.encode_to_bytes() {
