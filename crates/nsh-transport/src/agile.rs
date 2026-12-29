@@ -20,13 +20,11 @@ use nsh_crypto::{
 use nsh_proto::{ChannelKind, Frame, PROTOCOL_VERSION, QosTier, SessionState, validate_0rtt_frame};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 
+use crate::bulk::{BulkDataStream, BulkStreamHeader, BulkTransferHub, BulkTransportKind};
 use crate::carrier::{CarrierConnection, CarrierKind, CarrierMetrics, SecretBytes32};
 use crate::error::{Result, TransportError};
-use crate::h2_capsule::{H2CapsuleClient, H2CapsuleServer};
-use crate::quic::{
-    AcceptedBulkStream, BulkStreamHeader, BulkTransferHub, IncomingQuic, QuicClient, QuicServer,
-    QuicTransportOptions,
-};
+use crate::h2_capsule::{H2CapsuleClient, H2CapsuleServer, IncomingTcp};
+use crate::quic::{IncomingQuic, QuicClient, QuicServer, QuicTransportOptions};
 
 const CHANNEL_ACK_COALESCE_INTERVAL: Duration = Duration::from_millis(25);
 const CHANNEL_ACK_COALESCE_BYTES: u64 = 256 * 1024;
@@ -184,6 +182,7 @@ struct AgileClientInner {
     config: AgileConfig,
     session_id: [u8; 16],
     resume_secret: SecretBytes32,
+    bulk_tcp_connector: Option<tokio_rustls::TlsConnector>,
     state: Mutex<ClientSessionData>,
     health: Mutex<HealthTracker>,
     migrate_lock: Mutex<()>,
@@ -255,11 +254,14 @@ impl AgileSessionClient {
         let (app_frame_tx, app_frame_rx) = mpsc::channel::<Frame>(2048);
         let (app_dgram_tx, app_dgram_rx) = mpsc::channel::<Bytes>(256);
         let is_quic = carrier.kind() == CarrierKind::Quic;
+        let bulk_tcp_connector =
+            H2CapsuleClient::build_bulk_tls_connector(config.pinned_fp.as_deref()).ok();
 
         let inner = Arc::new(AgileClientInner {
             config,
             session_id,
             resume_secret,
+            bulk_tcp_connector,
             state: Mutex::new(ClientSessionData {
                 session: SessionState::new(session_id),
                 opened_channels: Vec::new(),
@@ -338,6 +340,59 @@ impl AgileSessionClient {
         self.inner.is_quic_active.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if this session is open and can dial dedicated PQ-TLS-1.3 TCP bulk streams
+    /// (`ALPN = nsh-bulk/1`) on the server's TCP listener (`h2_addr`).
+    #[inline]
+    pub fn has_tcp_bulk(&self) -> bool {
+        !self.inner.closed.load(Ordering::Relaxed)
+    }
+
+    /// Returns a live [`quinn::ConnectionStats`] snapshot when the active carrier is QUIC,
+    /// or `None` when running over H2/TCP or Stdio.
+    pub async fn active_quic_stats(&self) -> Option<quinn::ConnectionStats> {
+        let carrier = self.inner.state.lock().await.active_carrier.clone();
+        carrier
+            .as_quic()
+            .map(crate::quic::QuicCarrier::connection_stats)
+    }
+
+    /// Opens a dedicated raw PQ-TLS-1.3 (`X25519MLKEM768`) TCP bulk stream (`ALPN = nsh-bulk/1`)
+    /// to the server's TCP listener (`config.h2_addr`) with a 5 s timeout.
+    pub async fn open_tcp_bulk_stream(&self, header: &BulkStreamHeader) -> Result<BulkDataStream> {
+        if self.inner.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::Closed);
+        }
+        let connector = match &self.inner.bulk_tcp_connector {
+            Some(c) => c.clone(),
+            None => H2CapsuleClient::build_bulk_tls_connector(
+                self.inner.config.pinned_fp.as_deref(),
+            )?,
+        };
+        H2CapsuleClient::connect_bulk_stream_with_connector(
+            &connector,
+            self.inner.config.h2_addr,
+            &self.inner.config.server_name,
+            header,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// Opens a bulk stream using the explicitly requested [`BulkTransportKind`].
+    pub async fn open_bulk_stream_with_transport(
+        &self,
+        header: &BulkStreamHeader,
+        transport: BulkTransportKind,
+    ) -> Result<BulkDataStream> {
+        match transport {
+            BulkTransportKind::PqTcp => self.open_tcp_bulk_stream(header).await,
+            BulkTransportKind::Quic => self.open_parallel_bulk_stream(header).await,
+            BulkTransportKind::L55Fallback => Err(TransportError::InvalidState(
+                "L55Fallback does not use dedicated bulk streams".into(),
+            )),
+        }
+    }
+
     /// Opens a dedicated raw bidirectional QUIC bulk stream (`STREAM_TAG_BULK = 0x02`) on the
     /// active QUIC carrier, or returns [`TransportError::InvalidState`] if not currently on QUIC.
     pub async fn open_bulk_stream(
@@ -365,7 +420,7 @@ impl AgileSessionClient {
     pub async fn open_parallel_bulk_stream(
         &self,
         header: &BulkStreamHeader,
-    ) -> Result<AcceptedBulkStream> {
+    ) -> Result<BulkDataStream> {
         if self.inner.closed.load(Ordering::Relaxed) {
             return Err(TransportError::Closed);
         }
@@ -390,7 +445,7 @@ impl AgileSessionClient {
             );
         }
         let (send, recv) = self.open_bulk_stream(header).await?;
-        Ok(AcceptedBulkStream::from_streams(*header, send, recv))
+        Ok(BulkDataStream::from_streams(*header, send, recv))
     }
 
     /// Opens a logical L5.5 channel and registers it in [`SessionState`].
@@ -1626,21 +1681,23 @@ impl AgileServerSession {
         self.live.is_quic_active.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if this server session is open and can accept dedicated PQ-TLS-1.3 TCP bulk
+    /// streams (`ALPN = nsh-bulk/1`) on the server's TCP listener.
+    #[inline]
+    pub fn has_tcp_bulk(&self) -> bool {
+        !self.live.closed.load(Ordering::Relaxed)
+    }
+
     /// Registers a `transfer_id` and 128-bit `stream_token` in the server-wide [`BulkTransferHub`]
-    /// to receive authenticated incoming raw bulk streams (`STREAM_TAG_BULK = 0x02`) arriving on
-    /// either the primary QUIC carrier or dedicated parallel bulk QUIC connections.
+    /// to receive authenticated incoming raw bulk streams arriving on QUIC (primary or dedicated
+    /// parallel connections) or PQ-TLS-1.3 TCP (`ALPN = nsh-bulk/1`).
     pub async fn register_bulk_transfer(
         &self,
         transfer_id: u64,
         stream_token: [u8; 16],
-    ) -> Result<mpsc::Receiver<AcceptedBulkStream>> {
+    ) -> Result<mpsc::Receiver<BulkDataStream>> {
         if self.live.closed.load(Ordering::Relaxed) {
             return Err(TransportError::Closed);
-        }
-        if !self.has_quic_bulk() {
-            return Err(TransportError::InvalidState(
-                "bulk QUIC streams require an active QUIC carrier".into(),
-            ));
         }
         Ok(self.live.bulk_hub.register(transfer_id, stream_token).await)
     }
@@ -1914,7 +1971,7 @@ impl AgileServer {
         })
         .abort_handle();
 
-        // Spawn H2/TCP accept loop.
+        // Spawn H2/TCP accept loop (multiplexes H2 Extended CONNECT + ALPN `nsh-bulk/1`).
         let h2_shared = Arc::clone(&shared);
         let h2_task = tokio::spawn(async move {
             let acceptor = h2_server.acceptor();
@@ -1924,14 +1981,16 @@ impl AgileServer {
                 };
                 let acc = acceptor.clone();
                 let shared_c = Arc::clone(&h2_shared);
+                let hub_c = h2_shared.bulk_hub.clone();
                 tokio::spawn(async move {
-                    match H2CapsuleServer::upgrade_tcp(acc, tcp, peer_addr).await {
-                        Ok(carrier) => {
+                    match H2CapsuleServer::upgrade_tcp_with_hub(acc, tcp, peer_addr, hub_c).await {
+                        Ok(IncomingTcp::H2(carrier)) => {
                             handle_incoming_carrier(shared_c, CarrierConnection::H2Tcp(carrier))
                                 .await;
                         }
+                        Ok(IncomingTcp::BulkHandled) => {}
                         Err(err) => {
-                            tracing::debug!("H2 incoming handshake failed: {err}");
+                            tracing::debug!("H2/TCP incoming handshake failed: {err}");
                         }
                     }
                 });

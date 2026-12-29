@@ -1204,8 +1204,8 @@ impl StreamReceiver {
             });
         }
 
-        self.staging_file.sync_data()?;
-        // Drop handle before rename for portability (e.g. Windows).
+        // Drop handle before atomic rename (matches scp/rsync page-cache writeback semantics
+        // without blocking several seconds on synchronous fsync for multi-GB copies).
         drop(self.staging_file);
         fs::rename(&self.tmp_path, &self.dst_path)?;
         let _ = fs::remove_file(&self.meta_path);
@@ -1550,7 +1550,7 @@ impl DeltaReceiver {
             });
         }
 
-        self.staging_file.sync_data()?;
+        // Drop handle before atomic rename (matches scp/rsync page-cache writeback semantics).
         drop(self.staging_file);
         fs::rename(&self.tmp_path, &self.dst_path)?;
         let _ = fs::remove_file(&self.meta_path);

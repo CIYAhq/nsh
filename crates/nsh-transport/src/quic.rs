@@ -2,7 +2,7 @@
 //! + CUBIC high-BDP congestion control + RFC 9221 Datagrams + dual-stream priority multiplexing
 //! + dedicated low-priority bulk transfer streams (`STREAM_TAG_BULK`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,24 +31,22 @@ use crate::carrier::{
 };
 use crate::error::{Result, TransportError};
 
+pub use crate::bulk::{
+    AcceptedBulkStream, BULK_STREAM_HEADER_LEN, BULK_STREAM_PRIORITY, BulkDataStream,
+    BulkStreamHeader, BulkTransferHub, STREAM_TAG_BULK,
+};
+
 /// Default QUIC ALPN protocol identifier (`nsh/1`).
 pub const QUIC_ALPN: &[u8] = NSH_ALPN;
 
 const STREAM_TAG_DATA: u8 = 0x00;
 const STREAM_TAG_CTRL: u8 = 0x01;
-/// Wire stream tag identifying a raw dedicated QUIC bulk transfer stream (`0x02`).
-pub const STREAM_TAG_BULK: u8 = 0x02;
 
 const CTRL_STREAM_PRIORITY: i32 = 100;
 const DATA_STREAM_PRIORITY: i32 = 0;
-/// Stream priority for dedicated bulk transfer streams (strictly below interactive PTY/control).
-pub const BULK_STREAM_PRIORITY: i32 = -10;
-/// Default CUBIC initial congestion window (256 KiB; Quinn's pacer paces smoothly over RTT,
-/// cutting slow-start ramp time by a full RTT).
-pub const DEFAULT_CUBIC_INITIAL_WINDOW: u64 = 256 * 1024;
-
-/// Wire size in bytes of a [`BulkStreamHeader`] (`[0x02, transfer_id(8), stripe_idx(2), flags(2), token(16)]`).
-pub const BULK_STREAM_HEADER_LEN: usize = 29;
+/// Default CUBIC initial congestion window (64 KiB; avoids blasting 4 MB into a 1.6 MB Wi-Fi BDP
+/// in 2 RTTs while still ramping cleanly via slow start).
+pub const DEFAULT_CUBIC_INITIAL_WINDOW: u64 = 64 * 1024;
 
 /// Descending UDP socket buffer size ladder applied safely across Linux, macOS, and BSD.
 pub(crate) const UDP_SOCKET_BUF_LADDER: &[usize] = &[
@@ -87,181 +85,6 @@ pub(crate) fn bind_tuned_udp_socket(
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
     Ok(sock.into())
-}
-
-/// Fixed 29-byte big-endian header written at the start of every raw QUIC bulk stream.
-///
-/// Layout: `[tag=0x02 (1B), transfer_id (8B BE), stripe_idx (2B BE), flags (2B BE), stream_token (16B)]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BulkStreamHeader {
-    pub transfer_id: u64,
-    pub stripe_idx: u16,
-    pub flags: u16,
-    pub stream_token: [u8; 16],
-}
-
-impl BulkStreamHeader {
-    /// Serializes this header into its 29-byte big-endian wire representation.
-    pub fn encode(&self) -> [u8; BULK_STREAM_HEADER_LEN] {
-        let mut out = [0u8; BULK_STREAM_HEADER_LEN];
-        out[0] = STREAM_TAG_BULK;
-        out[1..9].copy_from_slice(&self.transfer_id.to_be_bytes());
-        out[9..11].copy_from_slice(&self.stripe_idx.to_be_bytes());
-        out[11..13].copy_from_slice(&self.flags.to_be_bytes());
-        out[13..29].copy_from_slice(&self.stream_token);
-        out
-    }
-
-    /// Parses a 29-byte big-endian wire header, verifying the `STREAM_TAG_BULK` (`0x02`) tag.
-    pub fn decode(raw: &[u8; BULK_STREAM_HEADER_LEN]) -> Result<Self> {
-        if raw[0] != STREAM_TAG_BULK {
-            return Err(TransportError::HandshakeFailed(format!(
-                "invalid bulk stream tag 0x{:02x}",
-                raw[0]
-            )));
-        }
-        let transfer_id = u64::from_be_bytes([
-            raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
-        ]);
-        let stripe_idx = u16::from_be_bytes([raw[9], raw[10]]);
-        let flags = u16::from_be_bytes([raw[11], raw[12]]);
-        let mut stream_token = [0u8; 16];
-        stream_token.copy_from_slice(&raw[13..29]);
-        Ok(Self {
-            transfer_id,
-            stripe_idx,
-            flags,
-            stream_token,
-        })
-    }
-}
-
-/// An authenticated raw QUIC bulk stream accepted by the server or opened by the client.
-///
-/// For dedicated parallel bulk connections, `_conn` and `_endpoint` keep the underlying QUIC
-/// connection alive until this handle is dropped (after transfer completion).
-pub struct AcceptedBulkStream {
-    pub header: BulkStreamHeader,
-    pub send: SendStream,
-    pub recv: RecvStream,
-    _conn: Option<Connection>,
-    _endpoint: Option<Endpoint>,
-}
-
-impl AcceptedBulkStream {
-    pub(crate) fn new(
-        header: BulkStreamHeader,
-        send: SendStream,
-        recv: RecvStream,
-        conn: Option<Connection>,
-        endpoint: Option<Endpoint>,
-    ) -> Self {
-        Self {
-            header,
-            send,
-            recv,
-            _conn: conn,
-            _endpoint: endpoint,
-        }
-    }
-
-    /// Wraps a raw bulk stream opened on an existing primary [`QuicCarrier`].
-    pub fn from_streams(header: BulkStreamHeader, send: SendStream, recv: RecvStream) -> Self {
-        Self::new(header, send, recv, None, None)
-    }
-
-    /// Returns the dedicated QUIC [`Connection`] owned by this bulk stream, if any.
-    #[inline]
-    pub fn dedicated_connection(&self) -> Option<&Connection> {
-        self._conn.as_ref()
-    }
-}
-
-impl std::fmt::Debug for AcceptedBulkStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AcceptedBulkStream")
-            .field("header", &self.header)
-            .field("dedicated", &self._conn.is_some())
-            .finish()
-    }
-}
-
-type BulkHubMap = HashMap<u64, ([u8; 16], mpsc::Sender<AcceptedBulkStream>)>;
-
-/// Server-wide registry routing authenticated raw QUIC bulk streams (`STREAM_TAG_BULK = 0x02`)
-/// arriving either on a session's primary QUIC connection or on dedicated parallel bulk QUIC
-/// connections.
-#[derive(Clone, Default)]
-pub struct BulkTransferHub {
-    inner: Arc<Mutex<BulkHubMap>>,
-}
-
-impl std::fmt::Debug for BulkTransferHub {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BulkTransferHub").finish_non_exhaustive()
-    }
-}
-
-impl BulkTransferHub {
-    /// Creates an empty [`BulkTransferHub`].
-    pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Registers an expected `(transfer_id, stream_token)` pair and returns a channel that
-    /// yields authenticated incoming [`AcceptedBulkStream`]s.
-    pub async fn register(
-        &self,
-        transfer_id: u64,
-        stream_token: [u8; 16],
-    ) -> mpsc::Receiver<AcceptedBulkStream> {
-        let (tx, rx) = mpsc::channel::<AcceptedBulkStream>(64);
-        let mut guard = self.inner.lock().await;
-        guard.insert(transfer_id, (stream_token, tx));
-        rx
-    }
-
-    /// Unregisters `transfer_id` so subsequent bulk streams for it are rejected.
-    pub async fn unregister(&self, transfer_id: u64) {
-        let mut guard = self.inner.lock().await;
-        guard.remove(&transfer_id);
-    }
-
-    /// Verifies `header` in constant time against registered transfers and dispatches the stream.
-    ///
-    /// Returns `Ok(())` on successful dispatch, or `Err((send, recv))` if unauthorized or closed.
-    pub(crate) async fn dispatch(
-        &self,
-        header: BulkStreamHeader,
-        send: SendStream,
-        recv: RecvStream,
-        conn_guard: Option<Connection>,
-    ) -> std::result::Result<(), (SendStream, RecvStream)> {
-        let tx_opt = {
-            let guard = self.inner.lock().await;
-            guard.get(&header.transfer_id).and_then(|(expected_token, tx)| {
-                if constant_time_eq(expected_token, &header.stream_token) {
-                    Some(tx.clone())
-                } else {
-                    None
-                }
-            })
-        };
-        let Some(tx) = tx_opt else {
-            return Err((send, recv));
-        };
-        let _ = send.set_priority(BULK_STREAM_PRIORITY);
-        let accepted = AcceptedBulkStream::new(header, send, recv, conn_guard, None);
-        match tx.send(accepted).await {
-            Ok(()) => Ok(()),
-            Err(send_err) => {
-                let a = send_err.0;
-                Err((a.send, a.recv))
-            }
-        }
-    }
 }
 
 /// Result of upgrading an incoming QUIC connection against a shared [`BulkTransferHub`].
@@ -330,7 +153,7 @@ pub fn build_quic_transport_config(opts: &QuicTransportOptions) -> Result<Arc<Tr
 
     let mut ack_cfg = AckFrequencyConfig::default();
     ack_cfg
-        .ack_eliciting_threshold(VarInt::from_u32(10))
+        .ack_eliciting_threshold(VarInt::from_u32(6))
         .max_ack_delay(Some(Duration::from_millis(10)))
         .reordering_threshold(VarInt::from_u32(2));
     transport.ack_frequency_config(Some(ack_cfg));
@@ -488,7 +311,8 @@ impl QuicCarrier {
                 conn.close(401u32.into(), b"bulk-header-invalid");
                 return Ok(IncomingQuic::BulkHandled);
             };
-            if let Err((mut s, mut r)) = hub.dispatch(header, send1, recv1, Some(conn.clone())).await
+            if let Err((mut s, mut r)) =
+                hub.dispatch_quic(header, send1, recv1, Some(conn.clone())).await
             {
                 let _ = s.reset(401u32.into());
                 let _ = r.stop(401u32.into());
@@ -803,6 +627,12 @@ impl QuicCarrier {
         self.inner.bulk_hub.unregister(transfer_id).await;
     }
 
+    /// Returns a live [`quinn::ConnectionStats`] snapshot from the underlying QUIC connection.
+    #[inline]
+    pub fn connection_stats(&self) -> quinn::ConnectionStats {
+        self.inner.conn.stats()
+    }
+
     /// Returns raw `(sent_packets, lost_packets)` counters from the active QUIC path for
     /// accurate delta packet-loss evaluation.
     pub fn path_packet_counts(&self) -> (u64, u64) {
@@ -919,7 +749,7 @@ async fn quic_bulk_acceptor_task(
                 let _ = recv.stop(401u32.into());
                 return;
             };
-            if let Err((mut s, mut r)) = hub_c.dispatch(header, send, recv, None).await {
+            if let Err((mut s, mut r)) = hub_c.dispatch_quic(header, send, recv, None).await {
                 let _ = s.reset(401u32.into());
                 let _ = r.stop(401u32.into());
             }
@@ -1350,7 +1180,7 @@ impl QuicClient {
         let wire = header.encode();
         send.write_all(&wire).await?;
 
-        Ok(AcceptedBulkStream::new(
+        Ok(BulkDataStream::from_quic(
             *header,
             send,
             recv,

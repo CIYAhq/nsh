@@ -21,7 +21,9 @@ use nsh_pty::{
     KernelPtyFlags, Osc133Zone as PtyOsc133Zone, PtyStateSnapshot, ShadowDelta,
     ShadowEntry as PtyShadowEntry, VtModeFlags,
 };
-use nsh_transport::{AcceptedBulkStream, AgileSessionClient, BulkStreamHeader};
+use nsh_transport::{
+    AcceptedBulkStream, AgileSessionClient, BulkDataStream, BulkStreamHeader, BulkTransportKind,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
@@ -669,6 +671,19 @@ impl ClientSessionMux {
         self.client.has_quic_bulk()
     }
 
+    /// Returns `true` if this session is open and can dial dedicated PQ-TLS-1.3 TCP bulk streams
+    /// (`ALPN = nsh-bulk/1`) on the server's TCP listener (`h2_addr`).
+    #[inline]
+    pub fn has_tcp_bulk(&self) -> bool {
+        self.client.has_tcp_bulk()
+    }
+
+    /// Returns a live [`quinn::ConnectionStats`] snapshot when the active carrier is QUIC,
+    /// or `None` when running over H2/TCP or Stdio.
+    pub async fn active_quic_stats(&self) -> Option<quinn::ConnectionStats> {
+        self.client.active_quic_stats().await
+    }
+
     /// Opens a dedicated raw bidirectional QUIC bulk stream (`STREAM_TAG_BULK = 0x02`) on the
     /// active QUIC carrier.
     pub async fn open_bulk_stream(&self, header: &BulkStreamHeader) -> Result<AcceptedBulkStream> {
@@ -684,6 +699,19 @@ impl ClientSessionMux {
         header: &BulkStreamHeader,
     ) -> Result<AcceptedBulkStream> {
         Ok(self.client.open_parallel_bulk_stream(header).await?)
+    }
+
+    /// Opens a dedicated bulk data stream using the explicitly requested [`BulkTransportKind`]
+    /// (`BulkTransportKind::PqTcp` or `BulkTransportKind::Quic`).
+    pub async fn open_bulk_stream_with_transport(
+        &self,
+        header: &BulkStreamHeader,
+        transport: BulkTransportKind,
+    ) -> Result<BulkDataStream> {
+        Ok(self
+            .client
+            .open_bulk_stream_with_transport(header, transport)
+            .await?)
     }
 
     /// Send an unreliable RFC 9221 / RFC 9297 datagram.

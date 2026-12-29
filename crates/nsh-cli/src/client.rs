@@ -856,8 +856,13 @@ where
 // 3. High-Speed File Copy (`nsh cp`) — Delegated to `crate::file_sync`
 // ============================================================================
 
+pub use crate::file_sync::{
+    BulkTransportPreference, FileCopyOptions, FileCopyReport, FileCopyTelemetry,
+    QuicTransferTelemetry,
+};
+
 /// Perform a high-speed upload (`is_upload = true`) or download (`is_upload = false`)
-/// with zero-scan streaming + adaptive Zstd + parallel QUIC bulk stripes, automatic
+/// with zero-scan streaming + adaptive Zstd + unified PQ-TCP / QUIC bulk stripes, automatic
 /// FastCDC delta sync for existing destinations, chunk/block resume, and BLAKE3 verification.
 pub async fn run_file_copy(
     mux: Arc<ClientSessionMux>,
@@ -867,6 +872,18 @@ pub async fn run_file_copy(
     profile: ChunkProfile,
 ) -> Result<TransferStats> {
     crate::file_sync::run_file_copy(mux, src, dst, is_upload, profile).await
+}
+
+/// Perform a high-speed file copy with explicit transport/striping options and return
+/// both [`TransferStats`] and rich per-phase / QUIC [`FileCopyTelemetry`].
+pub async fn run_file_copy_with_options(
+    mux: Arc<ClientSessionMux>,
+    src: &Path,
+    dst: &Path,
+    is_upload: bool,
+    opts: FileCopyOptions,
+) -> Result<FileCopyReport> {
+    crate::file_sync::run_file_copy_with_options(mux, src, dst, is_upload, opts).await
 }
 
 // ============================================================================

@@ -21,11 +21,15 @@ use nsh_crypto::{
 use nsh_proto::{CAPSULE_DATAGRAM, CAPSULE_NSH_FRAME, Capsule, Frame, QosScheduler, QosTier, SchedulerConfig};
 use rustls::pki_types::ServerName;
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::bulk::{
+    BULK_STREAM_HEADER_LEN, BULK_TCP_ALPN, BULK_TCP_READ_BUF_BYTES, BULK_TLS_SEND_BUF_LIMIT,
+    BulkDataStream, BulkStreamHeader, BulkTcpReader, BulkTransferHub, configure_tcp_bulk_streaming,
+};
 use crate::carrier::{CarrierKind, CarrierMetrics, SecretBytes32, default_frame_tier};
 use crate::error::{Result, TransportError};
 
@@ -107,7 +111,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ExportableTlsStream<S> {
 #[derive(Clone)]
 enum TlsExporterHandle {
     Client(Arc<StdMutex<tokio_rustls::client::TlsStream<TcpStream>>>),
-    Server(Arc<StdMutex<tokio_rustls::server::TlsStream<TcpStream>>>),
+    Server(Arc<StdMutex<tokio_rustls::server::TlsStream<BulkTcpReader>>>),
 }
 
 impl TlsExporterHandle {
@@ -514,7 +518,20 @@ async fn h2_reader_task(
     let _ = dgram_tx.send(Err(TransportError::Closed)).await;
 }
 
+/// Result of upgrading an incoming TCP connection on [`H2CapsuleServer`] against a shared
+/// [`BulkTransferHub`].
+#[derive(Debug)]
+pub enum IncomingTcp {
+    /// Normal HTTP/2 Extended CONNECT (`nsh-capsule`) L5.5 session carrier.
+    H2(H2CapsuleCarrier),
+    /// Dedicated raw PQ-TLS-1.3 TCP bulk stream (`ALPN = nsh-bulk/1`) dispatched to [`BulkTransferHub`].
+    BulkHandled,
+}
+
 /// HTTP/2 Extended CONNECT (`nsh-capsule`) + PQ TLS 1.3 server listener.
+///
+/// Also multiplexes dedicated raw PQ-TLS-1.3 TCP bulk streams (`ALPN = nsh-bulk/1`) on the same
+/// listening port via [`H2CapsuleServer::upgrade_tcp_with_hub`].
 pub struct H2CapsuleServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -523,8 +540,20 @@ pub struct H2CapsuleServer {
 impl H2CapsuleServer {
     /// Binds an H2 Capsule TLS 1.3 server enforcing `X25519MLKEM768` on `addr`.
     pub async fn bind(addr: SocketAddr, identity: &HostIdentity) -> Result<Self> {
-        let server_tls =
-            build_server_tls_config(identity, vec![H2_ALPN.to_vec(), NSH_ALPN.to_vec()])?;
+        let server_tls = build_server_tls_config(
+            identity,
+            vec![H2_ALPN.to_vec(), NSH_ALPN.to_vec(), BULK_TCP_ALPN.to_vec()],
+        )?;
+        let server_tls = match Arc::try_unwrap(server_tls) {
+            Ok(mut cfg) => {
+                // Disable unsolicited post-handshake TLS 1.3 NewSessionTickets so upload-only
+                // TCP bulk clients closing their socket after `finish_with_sentinel` never have
+                // unread server bytes in their kernel recv buffer (which would emit TCP RST).
+                cfg.send_tls13_tickets = 0;
+                Arc::new(cfg)
+            }
+            Err(arc) => arc,
+        };
         let acceptor = TlsAcceptor::from(server_tls);
         let listener = TcpListener::bind(addr).await?;
         Ok(Self { listener, acceptor })
@@ -558,24 +587,67 @@ impl H2CapsuleServer {
         tcp: TcpStream,
         peer_addr: SocketAddr,
     ) -> Result<H2CapsuleCarrier> {
-        configure_tcp_low_latency(&tcp)?;
+        match Self::upgrade_tcp_with_hub(acceptor, tcp, peer_addr, BulkTransferHub::new()).await? {
+            IncomingTcp::H2(carrier) => Ok(carrier),
+            IncomingTcp::BulkHandled => Err(TransportError::HandshakeFailed(
+                "unexpected bulk TCP ALPN stream on H2-only endpoint".into(),
+            )),
+        }
+    }
+
+    /// Upgrades an accepted `TcpStream`, multiplexing dedicated PQ-TLS-1.3 TCP bulk streams
+    /// (`ALPN = nsh-bulk/1`) directly into `hub` and normal HTTP/2 Extended CONNECT connections
+    /// into [`IncomingTcp::H2`].
+    pub async fn upgrade_tcp_with_hub(
+        acceptor: TlsAcceptor,
+        tcp: TcpStream,
+        peer_addr: SocketAddr,
+        hub: BulkTransferHub,
+    ) -> Result<IncomingTcp> {
+        // Use TCP_NODELAY during the 1-RTT PQ TLS 1.3 handshake for minimal handshake latency.
+        tcp.set_nodelay(true)?;
+        let buffered_tcp = BufReader::with_capacity(BULK_TCP_READ_BUF_BYTES, tcp);
         let hs_start = Instant::now();
-        let tls_stream = acceptor.accept(tcp).await?;
+        let mut tls_stream = acceptor.accept(buffered_tcp).await?;
         let hs_us = hs_start.elapsed().as_micros() as u64;
 
-        let (pq_suite_id, kx_group, alpn) = {
+        let (pq_suite_id, kx_group, alpn_bytes) = {
             let conn = tls_stream.get_ref().1;
             let suite = verify_connection_pq(conn)?;
             let kx = conn
                 .negotiated_key_exchange_group()
                 .map(|g| format!("{:?}", g.name()))
                 .unwrap_or_default();
-            let alpn = conn
-                .alpn_protocol()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
+            let alpn = conn.alpn_protocol().map(|b| b.to_vec());
             (suite, kx, alpn)
         };
+
+        if alpn_bytes.as_deref() == Some(BULK_TCP_ALPN) {
+            configure_tcp_bulk_streaming(tls_stream.get_ref().0.get_ref())?;
+            tls_stream
+                .get_mut()
+                .1
+                .set_buffer_limit(Some(BULK_TLS_SEND_BUF_LIMIT));
+
+            let mut raw = [0u8; BULK_STREAM_HEADER_LEN];
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(5), tls_stream.read_exact(&mut raw)).await;
+            let Ok(Ok(_)) = read_res else {
+                drop(tls_stream);
+                return Ok(IncomingTcp::BulkHandled);
+            };
+            let Ok(header) = BulkStreamHeader::decode(&raw) else {
+                drop(tls_stream);
+                return Ok(IncomingTcp::BulkHandled);
+            };
+            let _ = hub.dispatch_tcp(header, tls_stream, peer_addr).await;
+            return Ok(IncomingTcp::BulkHandled);
+        }
+
+        configure_tcp_low_latency(tls_stream.get_ref().0.get_ref())?;
+        let alpn = alpn_bytes
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
 
         let shared = Arc::new(StdMutex::new(tls_stream));
         let exporter = TlsExporterHandle::Server(Arc::clone(&shared));
@@ -624,7 +696,7 @@ impl H2CapsuleServer {
             }
         });
 
-        Ok(H2CapsuleCarrier::assemble(
+        Ok(IncomingTcp::H2(H2CapsuleCarrier::assemble(
             exporter,
             send_stream,
             recv_stream,
@@ -634,7 +706,7 @@ impl H2CapsuleServer {
             peer_addr,
             hs_us,
             driver.abort_handle(),
-        ))
+        )))
     }
 }
 
@@ -755,5 +827,67 @@ impl H2CapsuleClient {
         tokio::time::timeout(timeout, Self::connect(addr, server_name, pinned_fp))
             .await
             .map_err(|_| TransportError::Timeout(format!("H2/TCP connect to {addr} timed out")))?
+    }
+
+    /// Builds a reusable PQ-TLS-1.3 (`X25519MLKEM768`) [`TlsConnector`] advertising
+    /// `ALPN = nsh-bulk/1` for dedicated TCP bulk streams.
+    pub fn build_bulk_tls_connector(pinned_fp: Option<&str>) -> Result<TlsConnector> {
+        let client_tls = build_client_tls_config(pinned_fp, vec![BULK_TCP_ALPN.to_vec()])?;
+        Ok(TlsConnector::from(client_tls))
+    }
+
+    /// Connects a dedicated raw PQ-TLS-1.3 (`X25519MLKEM768`) TCP bulk stream (`ALPN = nsh-bulk/1`)
+    /// using a pre-built [`TlsConnector`], authenticates with the 29-byte `header`, and configures
+    /// high-BDP streaming buffers (256 KiB `BufReader`, 256 KiB `rustls` send buffer coalescing).
+    pub async fn connect_bulk_stream_with_connector(
+        connector: &TlsConnector,
+        addr: SocketAddr,
+        server_name: &str,
+        header: &BulkStreamHeader,
+        timeout: Duration,
+    ) -> Result<BulkDataStream> {
+        let fut = async {
+            let tcp = TcpStream::connect(addr).await?;
+            // Enable TCP_NODELAY during the 1-RTT PQ TLS 1.3 handshake + 29-byte header flush.
+            tcp.set_nodelay(true)?;
+            let peer_addr = tcp.peer_addr().unwrap_or(addr);
+            let buffered_tcp = BufReader::with_capacity(BULK_TCP_READ_BUF_BYTES, tcp);
+
+            let sni = ServerName::try_from(server_name.to_owned()).map_err(|e| {
+                TransportError::HandshakeFailed(format!("invalid server name `{server_name}`: {e}"))
+            })?;
+
+            let mut tls_stream = connector.connect(sni, buffered_tcp).await?;
+            {
+                let conn = tls_stream.get_ref().1;
+                let _ = verify_connection_pq(conn)?;
+                if conn.alpn_protocol() != Some(BULK_TCP_ALPN) {
+                    return Err(TransportError::HandshakeFailed(format!(
+                        "bulk TCP server negotiated unexpected ALPN {:?}",
+                        conn.alpn_protocol()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                    )));
+                }
+            }
+
+            tls_stream
+                .get_mut()
+                .1
+                .set_buffer_limit(Some(BULK_TLS_SEND_BUF_LIMIT));
+
+            let wire = header.encode();
+            tls_stream.write_all(&wire).await?;
+            tls_stream.flush().await?;
+
+            configure_tcp_bulk_streaming(tls_stream.get_ref().0.get_ref())?;
+
+            Ok(BulkDataStream::from_tcp_client(*header, tls_stream, peer_addr))
+        };
+
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| {
+                TransportError::Timeout(format!("PQ-TCP bulk stream connect to {addr} timed out"))
+            })?
     }
 }

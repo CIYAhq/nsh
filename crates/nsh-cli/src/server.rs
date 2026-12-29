@@ -530,6 +530,13 @@ impl SessionTransport {
         }
     }
 
+    pub(crate) fn has_tcp_bulk(&self) -> bool {
+        match self {
+            SessionTransport::Agile(s) => s.has_tcp_bulk(),
+            SessionTransport::Stdio { .. } => false,
+        }
+    }
+
     pub(crate) async fn register_bulk_transfer(
         &self,
         transfer_id: u64,

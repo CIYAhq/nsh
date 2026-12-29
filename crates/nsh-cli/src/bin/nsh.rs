@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_cli::agent::policy::AgentPolicy;
 use nsh_cli::auto_connect::{AutoConnectOutcome, connect_smart, install_remote_server};
 use nsh_cli::updater::{
@@ -16,8 +16,9 @@ use nsh_cli::updater::{
     load_fleet_servers, load_managed_servers, short_hash, update_fleet, update_local,
 };
 use nsh_cli::client::{
-    TargetOverrides, TargetSpec, run_doctor, run_exec, run_file_copy, run_interactive_pty,
-    run_mcp_server, run_pq_rekey, split_cp_endpoint, start_local_forwards,
+    BulkTransportPreference, FileCopyOptions, TargetOverrides, TargetSpec, run_doctor, run_exec,
+    run_file_copy_with_options, run_interactive_pty, run_mcp_server, run_pq_rekey,
+    split_cp_endpoint, start_local_forwards,
 };
 use nsh_cli::rpc_wire::{ClientSessionMux, RemoteAgentBackend};
 use nsh_crypto::{CapabilityScope, DEFAULT_DELEGATION_TTL_SECS, DelegationToken, HostIdentity};
@@ -69,6 +70,59 @@ impl ConnOpts {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BulkTransportArg {
+    Auto,
+    Quic,
+    Tcp,
+}
+
+impl From<BulkTransportArg> for BulkTransportPreference {
+    fn from(arg: BulkTransportArg) -> Self {
+        match arg {
+            BulkTransportArg::Auto => BulkTransportPreference::Auto,
+            BulkTransportArg::Quic => BulkTransportPreference::Quic,
+            BulkTransportArg::Tcp => BulkTransportPreference::Tcp,
+        }
+    }
+}
+
+fn resolve_cp_bulk_transport(cli: Option<BulkTransportArg>) -> Result<BulkTransportPreference> {
+    if let Some(arg) = cli {
+        return Ok(arg.into());
+    }
+    match std::env::var("NSH_CP_TRANSPORT") {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(BulkTransportPreference::Auto),
+            "quic" => Ok(BulkTransportPreference::Quic),
+            "tcp" | "pq-tcp" => Ok(BulkTransportPreference::Tcp),
+            other => bail!(
+                "invalid NSH_CP_TRANSPORT='{other}' (expected 'auto', 'quic', or 'tcp')"
+            ),
+        },
+        _ => Ok(BulkTransportPreference::Auto),
+    }
+}
+
+fn resolve_cp_stripes(cli: Option<u16>) -> Result<Option<u16>> {
+    if let Some(n) = cli {
+        return Ok(Some(n));
+    }
+    match std::env::var("NSH_CP_STRIPES") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let n: u16 = raw
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid NSH_CP_STRIPES='{raw}' (expected integer 1..=8)"))?;
+            if !(1..=8).contains(&n) {
+                bail!("invalid NSH_CP_STRIPES={n} (must be in 1..=8)");
+            }
+            Ok(Some(n))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Top-level subcommands (`nsh exec|cp|doctor|ls|mcp|rekey|token|bootstrap`).
 #[derive(Debug, Parser)]
 #[command(
@@ -104,9 +158,21 @@ enum NshSubcommand {
         /// Use smaller 32 KiB average FastCDC chunks (faster dedup for small files).
         #[arg(long)]
         small_chunks: bool,
-        /// Emit transfer stats as JSON.
+        /// Emit transfer stats and telemetry as JSON.
         #[arg(long)]
         json: bool,
+        /// Print per-phase timing and transport telemetry after transfer.
+        #[arg(long)]
+        stats: bool,
+        /// Verbose output (prints detailed transport telemetry).
+        #[arg(short = 'v', long)]
+        verbose: bool,
+        /// Bulk data-plane transport (`auto`, `quic`, `tcp`; falls back to `NSH_CP_TRANSPORT`).
+        #[arg(long, value_enum)]
+        bulk_transport: Option<BulkTransportArg>,
+        /// Parallel bulk stripe count (`1..=8`; falls back to `NSH_CP_STRIPES`).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=8))]
+        stripes: Option<u16>,
         /// Source path (local path or `target:/remote/path`).
         src: String,
         /// Destination path (local path or `target:/remote/path`).
@@ -630,6 +696,10 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
             conn,
             small_chunks,
             json,
+            stats,
+            verbose,
+            bulk_transport,
+            stripes,
             src,
             dst,
         } => {
@@ -637,6 +707,11 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
                 ChunkProfile::SMALL
             } else {
                 ChunkProfile::DEFAULT
+            };
+            let opts = FileCopyOptions {
+                profile,
+                bulk_transport: resolve_cp_bulk_transport(bulk_transport)?,
+                stripes: resolve_cp_stripes(stripes)?,
             };
             let src_remote = split_cp_endpoint(&src);
             let dst_remote = split_cp_endpoint(&dst);
@@ -654,29 +729,74 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
 
             let spec = TargetSpec::parse(&target_str, &conn.to_overrides())?;
             let mux = connect_required(&spec).await?;
-            let t0 = std::time::Instant::now();
-            let stats = if is_upload {
-                run_file_copy(mux.clone(), &local_path, &remote_path, true, profile).await?
+            let report = if is_upload {
+                run_file_copy_with_options(mux.clone(), &local_path, &remote_path, true, opts)
+                    .await?
             } else {
-                run_file_copy(mux.clone(), &remote_path, &local_path, false, profile).await?
+                run_file_copy_with_options(mux.clone(), &remote_path, &local_path, false, opts)
+                    .await?
             };
-            let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
             mux.close().await;
 
             if json {
-                println!("{}", serde_json::to_string(&stats)?);
+                println!("{}", serde_json::to_string(&report)?);
             } else {
-                let mb_s = (stats.total_bytes as f64 / 1_000_000.0) / elapsed;
+                let t = &report.telemetry;
+                let elapsed = (t.total_ms / 1000.0).max(1e-6);
+                let transport_tag = if t.stripes > 0 {
+                    format!("[{} x{}]", t.bulk_transport, t.stripes)
+                } else {
+                    format!("[{}]", t.bulk_transport)
+                };
                 println!(
-                    "transferred {} / {} bytes in {:.2}s ({:.1} MB/s; {} blocks sent, {} reused, {:.1}% wire savings)",
-                    stats.bytes_transferred,
-                    stats.total_bytes,
+                    "transferred {} / {} bytes in {:.2}s ({:.1} MB/s {}; {} blocks sent, {} reused, {:.1}% wire savings)",
+                    report.stats.bytes_transferred,
+                    report.stats.total_bytes,
                     elapsed,
-                    mb_s,
-                    stats.chunks_sent,
-                    stats.chunks_reused,
-                    stats.savings_pct
+                    t.effective_mb_s,
+                    transport_tag,
+                    report.stats.chunks_sent,
+                    report.stats.chunks_reused,
+                    report.stats.savings_pct
                 );
+                if stats || verbose {
+                    println!(
+                        "telemetry: mode={} transport={} stripes={} wire={}B phases(hs={:.1}ms data={:.1}ms sync={:.1}ms total={:.1}ms) speed(eff={:.2}MB/s data={:.2}MB/s)",
+                        t.sync_mode,
+                        t.bulk_transport,
+                        t.stripes,
+                        t.wire_bytes,
+                        t.handshake_ms,
+                        t.data_ms,
+                        t.finalize_sync_ms,
+                        t.total_ms,
+                        t.effective_mb_s,
+                        t.data_mb_s,
+                    );
+                    if let Some(ref q) = t.quic {
+                        println!(
+                            "quic(conns={}): tx_ios={} tx_dgrams={} (batch={:.1}) rx_ios={} rx_dgrams={} (batch={:.1})",
+                            q.quic_connections,
+                            q.udp_tx_ios,
+                            q.udp_tx_datagrams,
+                            q.avg_tx_batch,
+                            q.udp_rx_ios,
+                            q.udp_rx_datagrams,
+                            q.avg_rx_batch,
+                        );
+                        println!(
+                            "path: sent_pkts={} lost_pkts={} ({:.2}%) cong_events={} cwnd={:.1}KiB rtt={:.1}ms min_rtt={:.1}ms mtu={}",
+                            q.sent_packets,
+                            q.lost_packets,
+                            q.loss_pct,
+                            q.congestion_events,
+                            q.cwnd_bytes as f64 / 1024.0,
+                            q.rtt_ms,
+                            q.min_rtt_ms,
+                            q.current_mtu,
+                        );
+                    }
+                }
             }
             Ok(0)
         }

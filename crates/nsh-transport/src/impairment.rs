@@ -101,11 +101,11 @@ impl BandwidthPolicer {
     ///
     /// Returns:
     /// - `None` if the packet should be tail-dropped by the policer.
-    /// - `Some(delay_ms)` for additional serialization/queuing delay to apply before forwarding.
-    fn admit(&mut self, pkt_bytes: usize, bandwidth_bps: Option<u64>) -> Option<u64> {
+    /// - `Some(delay)` for additional serialization/queuing delay to apply before forwarding.
+    fn admit(&mut self, pkt_bytes: usize, bandwidth_bps: Option<u64>) -> Option<Duration> {
         let Some(bps) = bandwidth_bps else {
             self.last_bps = None;
-            return Some(0);
+            return Some(Duration::ZERO);
         };
         if bps == 0 {
             return None;
@@ -113,11 +113,23 @@ impl BandwidthPolicer {
 
         let now = Instant::now();
         let rate_bytes_per_sec = (bps as f64) / 8.0;
-        let burst_cap = (rate_bytes_per_sec * 0.25).clamp(256.0, 4096.0);
+        let high_speed = bps > 1_000_000;
+        let (burst_cap, max_queue_ms) = if high_speed {
+            // Realistic high-speed Wi-Fi / ISP router FIFO queue (e.g., 160 Mbps = 20 MB/s):
+            // 10 ms token burst clamped to [32 KiB, 512 KiB], 120 ms tail-drop queue depth.
+            ((rate_bytes_per_sec * 0.01).clamp(32_768.0, 512_000.0), 120.0)
+        } else {
+            // Preserve exact low-bandwidth grayhole policer behavior (e.g., 10 kbps grayhole).
+            ((rate_bytes_per_sec * 0.25).clamp(256.0, 4096.0), 600.0)
+        };
 
         if self.last_bps != Some(bps) {
             self.last_bps = Some(bps);
-            self.tokens_bytes = burst_cap.min(256.0);
+            self.tokens_bytes = if high_speed {
+                burst_cap
+            } else {
+                burst_cap.min(256.0)
+            };
             self.last_refill = now;
         } else {
             let elapsed = now.duration_since(self.last_refill).as_secs_f64();
@@ -128,14 +140,17 @@ impl BandwidthPolicer {
         let cost = pkt_bytes as f64;
         if self.tokens_bytes >= cost {
             self.tokens_bytes -= cost;
-            Some(0)
+            Some(Duration::ZERO)
         } else {
             let deficit = cost - self.tokens_bytes;
             let wait_ms = (deficit / rate_bytes_per_sec) * 1000.0;
-            // Bounded virtual queue (600 ms max queuing delay; anything beyond is tail-dropped).
-            if wait_ms <= 600.0 {
+            if wait_ms <= max_queue_ms {
                 self.tokens_bytes -= cost;
-                Some(wait_ms.ceil() as u64)
+                if high_speed {
+                    Some(Duration::from_micros((wait_ms * 1000.0).ceil() as u64))
+                } else {
+                    Some(Duration::from_millis(wait_ms.ceil() as u64))
+                }
             } else {
                 None
             }
@@ -260,7 +275,7 @@ impl UdpImpairmentProxy {
                         task_stats
                             .bytes_dropped
                             .fetch_add(n as u64, Ordering::Relaxed);
-                    } else if let Some(bw_delay_ms) = c2s_policer.admit(n, cfg.bandwidth_bps) {
+                    } else if let Some(bw_delay) = c2s_policer.admit(n, cfg.bandwidth_bps) {
                         // Look up or create per-client upstream socket (supporting NAT port rebinding).
                         let needs_rebind = sessions
                             .get(&client_addr)
@@ -316,12 +331,13 @@ impl UdpImpairmentProxy {
                         }
 
                         if let Some(sess) = sessions.get(&client_addr) {
-                            let total_delay_ms = sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms)
-                                .saturating_add(bw_delay_ms);
+                            let total_delay =
+                                Duration::from_millis(sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms))
+                                    .saturating_add(bw_delay);
 
-                            if total_delay_ms > 0 {
+                            if !total_delay.is_zero() {
                                 task_stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
-                                let due = batch_now + Duration::from_millis(total_delay_ms);
+                                let due = batch_now + total_delay;
                                 let _ = sess.c2s_tx.send((due, pkt));
                             } else {
                                 let sent = match sess.upstream_sock.try_send(&pkt) {
@@ -611,15 +627,16 @@ fn spawn_udp_upstream_reader(
                         let mut p = policer.lock().expect("policer lock");
                         p.admit(n, cfg.bandwidth_bps)
                     } else {
-                        Some(0)
+                        Some(Duration::ZERO)
                     };
-                    if let Some(bw_delay_ms) = bw_delay {
-                        let total_delay_ms = sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms)
-                            .saturating_add(bw_delay_ms);
+                    if let Some(bw_delay) = bw_delay {
+                        let total_delay =
+                            Duration::from_millis(sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms))
+                                .saturating_add(bw_delay);
 
-                        if total_delay_ms > 0 {
+                        if !total_delay.is_zero() {
                             stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
-                            let due = Instant::now() + Duration::from_millis(total_delay_ms);
+                            let due = Instant::now() + total_delay;
                             enqueue_delayed(&mut delay_queue, due, pkt, client_addr);
                         } else {
                             let sent = match frontend.try_send_to(&pkt, client_addr) {
@@ -672,6 +689,46 @@ pub struct TcpImpairmentProxy {
     main_abort: tokio::task::AbortHandle,
 }
 
+struct TcpSharedShaper {
+    next_tx_available: Instant,
+    last_bps: Option<u64>,
+}
+
+impl TcpSharedShaper {
+    fn new() -> Self {
+        Self {
+            next_tx_available: Instant::now(),
+            last_bps: None,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.next_tx_available = now;
+    }
+
+    fn schedule(&mut self, now: Instant, bytes: usize, bps: u64) -> (Instant, Option<Instant>) {
+        if self.last_bps != Some(bps) {
+            self.last_bps = Some(bps);
+            self.next_tx_available = now;
+        }
+        let ser_time = Duration::from_secs_f64((bytes as f64 * 8.0) / (bps as f64));
+        let depart = self.next_tx_available.max(now) + ser_time;
+        self.next_tx_available = depart;
+        let max_queue = if bps > 1_000_000 {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(600)
+        };
+        let queue_depth = depart.saturating_duration_since(now);
+        let bp = if queue_depth > max_queue {
+            depart.checked_sub(max_queue)
+        } else {
+            None
+        };
+        (depart, bp)
+    }
+}
+
 impl TcpImpairmentProxy {
     /// Starts a live TCP impairment proxy forwarding to `upstream_addr`.
     pub async fn start(
@@ -682,6 +739,8 @@ impl TcpImpairmentProxy {
         let local_addr = listener.local_addr()?;
         let stats = Arc::new(AtomicStats::default());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let c2u_shaper = Arc::new(StdMutex::new(TcpSharedShaper::new()));
+        let u2c_shaper = Arc::new(StdMutex::new(TcpSharedShaper::new()));
 
         let task_cfg = Arc::clone(&config);
         let task_stats = Arc::clone(&stats);
@@ -700,6 +759,8 @@ impl TcpImpairmentProxy {
                 let cfg_c = Arc::clone(&task_cfg);
                 let stats_c = Arc::clone(&task_stats);
                 let shut_c = Arc::clone(&task_shutdown);
+                let c2u_sh = Arc::clone(&c2u_shaper);
+                let u2c_sh = Arc::clone(&u2c_shaper);
 
                 tokio::spawn(async move {
                     let _ = client_stream.set_nodelay(true);
@@ -717,6 +778,7 @@ impl TcpImpairmentProxy {
                         Arc::clone(&cfg_c),
                         Arc::clone(&stats_c),
                         Arc::clone(&shut_c),
+                        c2u_sh,
                     ));
                     let u2c = tokio::spawn(relay_tcp_half(
                         u_read,
@@ -724,6 +786,7 @@ impl TcpImpairmentProxy {
                         cfg_c,
                         stats_c,
                         shut_c,
+                        u2c_sh,
                     ));
                     let _ = tokio::join!(c2u, u2c);
                 });
@@ -775,29 +838,84 @@ impl Drop for TcpImpairmentProxy {
     }
 }
 
+const TCP_RELAY_CHUNK_BYTES: usize = 32 * 1024;
+const TCP_RELAY_QUEUE_CAP: usize = 512;
+
 async fn relay_tcp_half<R, W>(
     mut reader: R,
     mut writer: W,
     config: Arc<StdRwLock<ImpairmentConfig>>,
     stats: Arc<AtomicStats>,
     shutdown: Arc<AtomicBool>,
+    shared_shaper: Arc<StdMutex<TcpSharedShaper>>,
 ) where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buf = vec![0u8; 16 * 1024];
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, Bytes)>(TCP_RELAY_QUEUE_CAP);
+
+    let cfg_w = Arc::clone(&config);
+    let stats_w = Arc::clone(&stats);
+    let shut_w = Arc::clone(&shutdown);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some((due, chunk)) = rx.recv().await {
+            if shut_w.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = Instant::now();
+            if due > now {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+            }
+            if shut_w.load(Ordering::Relaxed) {
+                break;
+            }
+            if cfg_w.read().expect("config lock").blackhole {
+                stats_w.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                stats_w
+                    .bytes_dropped
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                while cfg_w.read().expect("config lock").blackhole
+                    && !shut_w.load(Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if shut_w.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if writer.write_all(&chunk).await.is_err() {
+                break;
+            }
+            stats_w.packets_forwarded.fetch_add(1, Ordering::Relaxed);
+            stats_w
+                .bytes_forwarded
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    let mut read_buf = BytesMut::with_capacity(256 * 1024);
+    let mut prev_due = Instant::now();
+
     while !shutdown.load(Ordering::Relaxed) {
-        let Ok(n) = reader.read(&mut buf).await else {
+        if read_buf.capacity() - read_buf.len() < TCP_RELAY_CHUNK_BYTES {
+            read_buf = BytesMut::with_capacity(256 * 1024);
+        }
+        read_buf.resize(TCP_RELAY_CHUNK_BYTES, 0);
+        let Ok(n) = reader.read(&mut read_buf[..TCP_RELAY_CHUNK_BYTES]).await else {
             break;
         };
         if n == 0 {
             break;
         }
+        read_buf.truncate(n);
+        let chunk = read_buf.split_to(n).freeze();
+
         let cfg = config.read().expect("config lock").clone();
         if cfg.blackhole {
             stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
             stats.bytes_dropped.fetch_add(n as u64, Ordering::Relaxed);
-            // Stall while blackholed until cleared or shutdown.
             while config.read().expect("config lock").blackhole
                 && !shutdown.load(Ordering::Relaxed)
             {
@@ -806,26 +924,48 @@ async fn relay_tcp_half<R, W>(
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
+            shared_shaper.lock().expect("shaper lock").reset(Instant::now());
         }
 
-        let mut delay_ms = sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms);
-        if let Some(bps) = cfg.bandwidth_bps
-            && bps > 0
-        {
-            let pace_ms = ((n as f64 * 8.0) / (bps as f64) * 1000.0).ceil() as u64;
-            delay_ms = delay_ms.saturating_add(pace_ms);
-        }
+        let now = Instant::now();
+        let prop_delay =
+            Duration::from_millis(sample_delay_ms(cfg.one_way_delay_ms, cfg.jitter_ms));
 
-        if delay_ms > 0 {
+        let (depart, backpressure_until) = match cfg.bandwidth_bps {
+            Some(0) => {
+                stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                stats.bytes_dropped.fetch_add(n as u64, Ordering::Relaxed);
+                continue;
+            }
+            Some(bps) => shared_shaper
+                .lock()
+                .expect("shaper lock")
+                .schedule(now, n, bps),
+            None => (now, None),
+        };
+
+        // Preserve strict FIFO ordering on TCP even when symmetric jitter is enabled.
+        let due = (depart + prop_delay).max(prev_due);
+        prev_due = due;
+
+        if due > now {
             stats.packets_delayed.fetch_add(1, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
 
-        if writer.write_all(&buf[..n]).await.is_err() {
+        if tx.send((due, chunk)).await.is_err() {
             break;
         }
-        stats.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-        stats.bytes_forwarded.fetch_add(n as u64, Ordering::Relaxed);
+
+        // Apply realistic bottleneck backpressure when virtual router FIFO exceeds max_queue
+        // so TCP's receive window throttles the sender cleanly to `bandwidth_bps`.
+        if let Some(resume_at) = backpressure_until {
+            let now2 = Instant::now();
+            if resume_at > now2 {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(resume_at)).await;
+            }
+        }
     }
-    let _ = writer.shutdown().await;
+
+    drop(tx);
+    let _ = writer_task.await;
 }

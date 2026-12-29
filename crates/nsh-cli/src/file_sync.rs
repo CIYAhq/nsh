@@ -16,8 +16,9 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -26,8 +27,9 @@ use nsh_proto::{ChannelKind, Frame, QosTier};
 use nsh_transfer::delta::{
     ChunkProfile, DeltaPlan, FILE_SYNC_PROTOCOL_V2, FILE_SYNC_PROTOCOL_VERSION, FileManifest,
     FileSyncChunk, FileSyncComplete, FileSyncHello, FileSyncManifest, FileSyncMessage,
-    FileSyncNeedChunks, SYNC_FLAG_QUIC_BULK, SYNC_FLAG_ZSTD, SYNC_MODE_DELTA, SYNC_MODE_STREAM,
-    TransferStats, compute_delta_plan, read_chunk_from_open_file,
+    FileSyncNeedChunks, SYNC_FLAG_QUIC_BULK, SYNC_FLAG_TCP_BULK, SYNC_FLAG_ZSTD, SYNC_MODE_DELTA,
+    SYNC_MODE_STREAM, TransferStats, compute_delta_plan, decode_stripe_hint, encode_stripe_hint,
+    read_chunk_from_open_file,
 };
 use nsh_transfer::stream_io::{
     AdaptiveZstdCompressor, BULK_BLOCK_HEADER_LEN, BULK_DELTA_CHUNK_HEADER_LEN, BitSet,
@@ -38,7 +40,8 @@ use nsh_transfer::stream_io::{
     expected_block_len, has_delta_partial, hash_blocks_parallel, read_exact_at,
     stream_staging_paths, write_all_at,
 };
-use nsh_transport::{AcceptedBulkStream, BulkStreamHeader};
+use nsh_transport::{BulkDataStream, BulkStreamHeader, BulkTransportKind, QuicConnStatsAgg};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::debug;
@@ -46,11 +49,13 @@ use tracing::debug;
 use crate::rpc_wire::ClientSessionMux;
 use crate::server::{SessionTransport, SharedServerState};
 
-const BULK_STRIPE_COUNT_LARGE: u16 = 4;
-const BULK_STREAM_MIN_MULTI_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_BULK_STRIPES: u16 = 2;
+const MAX_BULK_STRIPES: u16 = 8;
+const BULK_STREAM_MIN_MULTI_BYTES: u64 = 8 * 1024 * 1024;
+const BULK_STREAM_MIN_MULTI_BLOCKS: usize = 8;
 const BULK_DELTA_MIN_MULTI_CHUNKS: usize = 16;
 const BULK_DELTA_MIN_SINGLE_CHUNKS: usize = 4;
-const STRIPE_PIPELINE_DEPTH: usize = 8;
+const STRIPE_PIPELINE_DEPTH: usize = 4;
 const BULK_STREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const BULK_FLAG_STREAM: u16 = 0;
@@ -61,6 +66,125 @@ const MAX_BULK_DELTA_PAYLOAD: usize = (64 * 1024 * 1024) + 65_536;
 
 /// Magic header for `.nsh-part-*.meta` sidecar files (mirrors `nsh_transfer::stream_io`).
 const STREAM_META_MAGIC: &[u8; 8] = b"NSHPART1";
+
+// ============================================================================
+// Public File Copy Options & Telemetry Types
+// ============================================================================
+
+/// Bulk data-plane transport preference for `nsh cp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BulkTransportPreference {
+    /// Prefer dedicated PQ-TLS-1.3 TCP bulk (`nsh-bulk/1`) with transparent per-stripe fallback to QUIC bulk.
+    #[default]
+    Auto,
+    /// Force raw QUIC bulk streams (`STREAM_TAG_BULK = 0x02`).
+    Quic,
+    /// Force dedicated PQ-TLS-1.3 TCP bulk streams (`ALPN = nsh-bulk/1`).
+    Tcp,
+}
+
+/// Configurable options for [`run_file_copy_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileCopyOptions {
+    pub profile: ChunkProfile,
+    pub bulk_transport: BulkTransportPreference,
+    pub stripes: Option<u16>,
+}
+
+impl Default for FileCopyOptions {
+    fn default() -> Self {
+        Self {
+            profile: ChunkProfile::DEFAULT,
+            bulk_transport: BulkTransportPreference::Auto,
+            stripes: None,
+        }
+    }
+}
+
+impl FileCopyOptions {
+    /// Build default options with an explicit FastCDC [`ChunkProfile`].
+    pub fn with_profile(profile: ChunkProfile) -> Self {
+        Self {
+            profile,
+            ..Self::default()
+        }
+    }
+}
+
+/// Serializable per-transfer QUIC transport diagnostics aggregated across the primary
+/// session carrier delta and any dedicated parallel bulk QUIC connections.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuicTransferTelemetry {
+    pub quic_connections: usize,
+    pub udp_tx_ios: u64,
+    pub udp_tx_datagrams: u64,
+    pub udp_tx_bytes: u64,
+    pub avg_tx_batch: f64,
+    pub udp_rx_ios: u64,
+    pub udp_rx_datagrams: u64,
+    pub udp_rx_bytes: u64,
+    pub avg_rx_batch: f64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+    pub loss_pct: f64,
+    pub congestion_events: u64,
+    pub cwnd_bytes: u64,
+    pub rtt_ms: f64,
+    pub min_rtt_ms: f64,
+    pub current_mtu: u16,
+}
+
+impl From<QuicConnStatsAgg> for QuicTransferTelemetry {
+    fn from(a: QuicConnStatsAgg) -> Self {
+        Self {
+            quic_connections: a.quic_connections,
+            udp_tx_ios: a.udp_tx_ios,
+            udp_tx_datagrams: a.udp_tx_datagrams,
+            udp_tx_bytes: a.udp_tx_bytes,
+            avg_tx_batch: a.avg_tx_batch,
+            udp_rx_ios: a.udp_rx_ios,
+            udp_rx_datagrams: a.udp_rx_datagrams,
+            udp_rx_bytes: a.udp_rx_bytes,
+            avg_rx_batch: a.avg_rx_batch,
+            sent_packets: a.sent_packets,
+            lost_packets: a.lost_packets,
+            lost_bytes: a.lost_bytes,
+            loss_pct: a.loss_pct,
+            congestion_events: a.congestion_events,
+            cwnd_bytes: a.cwnd_bytes,
+            rtt_ms: a.rtt_ms,
+            min_rtt_ms: a.min_rtt_ms,
+            current_mtu: a.current_mtu,
+        }
+    }
+}
+
+/// Exact phase timings, negotiated transport, and optional QUIC diagnostics for one transfer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileCopyTelemetry {
+    pub bulk_transport: String,
+    pub sync_mode: String,
+    pub stripes: u16,
+    pub handshake_ms: f64,
+    pub data_ms: f64,
+    pub finalize_sync_ms: f64,
+    pub total_ms: f64,
+    pub effective_mb_s: f64,
+    pub data_mb_s: f64,
+    pub wire_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic: Option<QuicTransferTelemetry>,
+}
+
+/// Combined transfer statistics (flattened for JSON backwards compatibility) and telemetry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileCopyReport {
+    #[serde(flatten)]
+    pub stats: TransferStats,
+    pub telemetry: FileCopyTelemetry,
+}
 
 // ============================================================================
 // Shared Helpers
@@ -88,32 +212,131 @@ fn validate_stream_block_size(block_size: u32) -> Result<()> {
     Ok(())
 }
 
+fn bulk_transport_label(kind: BulkTransportKind) -> &'static str {
+    match kind {
+        BulkTransportKind::PqTcp => "pq-tcp",
+        BulkTransportKind::Quic => "quic",
+        BulkTransportKind::L55Fallback => "l5.5-fallback",
+    }
+}
+
+fn determine_actual_transport(handles: &[BulkDataStream]) -> BulkTransportKind {
+    if handles.is_empty() {
+        return BulkTransportKind::L55Fallback;
+    }
+    if handles
+        .iter()
+        .all(|h| h.transport_kind() == BulkTransportKind::PqTcp)
+    {
+        BulkTransportKind::PqTcp
+    } else {
+        BulkTransportKind::Quic
+    }
+}
+
+fn build_client_hello_flags(mux: &ClientSessionMux, opts: FileCopyOptions) -> u32 {
+    let clamped_stripes = opts
+        .stripes
+        .filter(|&s| s > 0)
+        .map(|s| s.min(MAX_BULK_STRIPES));
+    let mut flags = SYNC_FLAG_ZSTD | encode_stripe_hint(clamped_stripes);
+    match opts.bulk_transport {
+        BulkTransportPreference::Auto => {
+            if mux.has_tcp_bulk() {
+                flags |= SYNC_FLAG_TCP_BULK;
+            }
+            if mux.has_quic_bulk() {
+                flags |= SYNC_FLAG_QUIC_BULK;
+            }
+        }
+        BulkTransportPreference::Tcp => {
+            if mux.has_tcp_bulk() {
+                flags |= SYNC_FLAG_TCP_BULK;
+            }
+        }
+        BulkTransportPreference::Quic => {
+            if mux.has_quic_bulk() {
+                flags |= SYNC_FLAG_QUIC_BULK;
+            }
+        }
+    }
+    flags
+}
+
+fn negotiate_server_flags(client_flags: u32, transport: &SessionTransport) -> (bool, u32, bool) {
+    let use_zstd = (client_flags & SYNC_FLAG_ZSTD) != 0;
+    let can_tcp = (client_flags & SYNC_FLAG_TCP_BULK) != 0 && transport.has_tcp_bulk();
+    let can_quic = (client_flags & SYNC_FLAG_QUIC_BULK) != 0 && transport.has_quic_bulk();
+
+    let mut negotiated = if use_zstd { SYNC_FLAG_ZSTD } else { 0 };
+    let has_bulk = if can_tcp {
+        negotiated |= SYNC_FLAG_TCP_BULK;
+        if can_quic {
+            negotiated |= SYNC_FLAG_QUIC_BULK;
+        }
+        true
+    } else if can_quic {
+        negotiated |= SYNC_FLAG_QUIC_BULK;
+        true
+    } else {
+        false
+    };
+    (use_zstd, negotiated, has_bulk)
+}
+
 fn choose_stream_stripe_count(
-    use_quic_bulk: bool,
+    has_bulk: bool,
+    stripe_hint: Option<u16>,
     file_size: u64,
     block_size: u32,
     missing_count: usize,
 ) -> u16 {
-    if !use_quic_bulk || file_size == 0 || missing_count == 0 {
+    if !has_bulk || file_size == 0 || missing_count == 0 {
         return 0;
+    }
+    if let Some(hint) = stripe_hint {
+        let capped = hint.clamp(1, MAX_BULK_STRIPES);
+        return capped
+            .min(missing_count.min(usize::from(MAX_BULK_STRIPES)) as u16)
+            .max(1);
     }
     let missing_bytes = (missing_count as u64)
         .saturating_mul(u64::from(block_size))
         .min(file_size);
-    if missing_bytes >= BULK_STREAM_MIN_MULTI_BYTES && missing_count >= BULK_STRIPE_COUNT_LARGE as usize
+    if missing_bytes >= BULK_STREAM_MIN_MULTI_BYTES && missing_count >= BULK_STREAM_MIN_MULTI_BLOCKS
     {
-        BULK_STRIPE_COUNT_LARGE
+        DEFAULT_BULK_STRIPES
     } else {
         1
     }
 }
 
-fn choose_delta_stripe_count(use_quic_bulk: bool, max_stripes: u16, missing_count: usize) -> u16 {
-    if !use_quic_bulk || max_stripes == 0 || missing_count == 0 {
+fn choose_delta_max_stripes(has_bulk: bool, stripe_hint: Option<u16>) -> u16 {
+    if !has_bulk {
         return 0;
     }
+    match stripe_hint {
+        Some(h) => h.clamp(1, MAX_BULK_STRIPES),
+        None => DEFAULT_BULK_STRIPES,
+    }
+}
+
+fn choose_delta_stripe_count(
+    has_bulk: bool,
+    max_stripes: u16,
+    stripe_hint: Option<u16>,
+    missing_count: usize,
+) -> u16 {
+    if !has_bulk || max_stripes == 0 || missing_count == 0 {
+        return 0;
+    }
+    if stripe_hint.is_some() {
+        return max_stripes
+            .min(missing_count.min(usize::from(MAX_BULK_STRIPES)) as u16)
+            .max(1);
+    }
     if missing_count >= BULK_DELTA_MIN_MULTI_CHUNKS {
-        max_stripes.min(missing_count as u16)
+        max_stripes.min(missing_count.min(usize::from(MAX_BULK_STRIPES)) as u16)
     } else if missing_count >= BULK_DELTA_MIN_SINGLE_CHUNKS {
         1
     } else {
@@ -121,19 +344,116 @@ fn choose_delta_stripe_count(use_quic_bulk: bool, max_stripes: u16, missing_coun
     }
 }
 
-fn partition_contiguous(items: &[u32], stripe_count: u16) -> Vec<Vec<u32>> {
-    let k = usize::from(stripe_count);
-    if k == 0 {
-        return Vec::new();
+async fn open_bulk_stripe_client(
+    mux: &ClientSessionMux,
+    hdr: &BulkStreamHeader,
+    pref: BulkTransportPreference,
+    server_tcp_bulk: bool,
+    server_quic_bulk: bool,
+) -> Result<BulkDataStream> {
+    match pref {
+        BulkTransportPreference::Tcp => {
+            if server_tcp_bulk && mux.has_tcp_bulk() {
+                mux.open_bulk_stream_with_transport(hdr, BulkTransportKind::PqTcp)
+                    .await
+            } else {
+                bail!("PQ-TCP bulk transport requested but unavailable on this session")
+            }
+        }
+        BulkTransportPreference::Quic => {
+            if server_quic_bulk && mux.has_quic_bulk() {
+                mux.open_bulk_stream_with_transport(hdr, BulkTransportKind::Quic)
+                    .await
+            } else {
+                bail!("QUIC bulk transport requested but unavailable on this session")
+            }
+        }
+        BulkTransportPreference::Auto => {
+            if server_tcp_bulk && mux.has_tcp_bulk() {
+                match mux
+                    .open_bulk_stream_with_transport(hdr, BulkTransportKind::PqTcp)
+                    .await
+                {
+                    Ok(stream) => Ok(stream),
+                    Err(tcp_err) if server_quic_bulk && mux.has_quic_bulk() => {
+                        debug!(
+                            stripe_idx = hdr.stripe_idx,
+                            error = %tcp_err,
+                            "PQ-TCP bulk stripe connect failed; falling back to QUIC bulk on same transfer_id"
+                        );
+                        mux.open_bulk_stream_with_transport(hdr, BulkTransportKind::Quic)
+                            .await
+                    }
+                    Err(tcp_err) => Err(tcp_err),
+                }
+            } else if server_quic_bulk && mux.has_quic_bulk() {
+                mux.open_bulk_stream_with_transport(hdr, BulkTransportKind::Quic)
+                    .await
+            } else {
+                bail!("no bulk transport negotiated for stripe {}", hdr.stripe_idx)
+            }
+        }
     }
-    let n = items.len();
-    let mut parts = Vec::with_capacity(k);
-    for s in 0..k {
-        let start = s * n / k;
-        let end = (s + 1) * n / k;
-        parts.push(items[start..end].to_vec());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_telemetry(
+    actual_transport: BulkTransportKind,
+    sync_mode: &'static str,
+    stripes: u16,
+    handshake_ms: f64,
+    data_ms: f64,
+    finalize_sync_ms: f64,
+    total_ms: f64,
+    total_bytes: u64,
+    wire_bytes: u64,
+    primary_before: Option<quinn::ConnectionStats>,
+    primary_after: Option<quinn::ConnectionStats>,
+    dedicated_quic: &[quinn::ConnectionStats],
+) -> FileCopyTelemetry {
+    let effective_mb_s = if total_ms > 0.0 {
+        (total_bytes as f64 / 1_000_000.0) / (total_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let data_mb_s = if data_ms > 0.0 {
+        (total_bytes as f64 / 1_000_000.0) / (data_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let quic = match actual_transport {
+        BulkTransportKind::Quic => Some(QuicTransferTelemetry::from(
+            QuicConnStatsAgg::from_primary_delta_and_dedicated(
+                primary_before,
+                primary_after,
+                dedicated_quic,
+            ),
+        )),
+        BulkTransportKind::L55Fallback if primary_before.is_some() || primary_after.is_some() => {
+            Some(QuicTransferTelemetry::from(
+                QuicConnStatsAgg::from_primary_delta_and_dedicated(
+                    primary_before,
+                    primary_after,
+                    &[],
+                ),
+            ))
+        }
+        _ => None,
+    };
+
+    FileCopyTelemetry {
+        bulk_transport: bulk_transport_label(actual_transport).to_owned(),
+        sync_mode: sync_mode.to_owned(),
+        stripes,
+        handshake_ms,
+        data_ms,
+        finalize_sync_ms,
+        total_ms,
+        effective_mb_s,
+        data_mb_s,
+        wire_bytes,
+        quic,
     }
-    parts
 }
 
 fn read_magic_header(file: &File, file_size: u64) -> Vec<u8> {
@@ -264,7 +584,7 @@ fn flush_delta_receiver_meta(receiver: &Arc<StdMutex<Option<DeltaReceiver>>>) {
 /// Keeps server-side dedicated bulk QUIC connections alive in the background until the peer
 /// closes them (or a short safety timeout elapses), preventing premature `CONNECTION_CLOSE`
 /// frames from racing ahead of final FIN packets on unidirectional completion paths.
-fn keep_bulk_handles_until_peer_closes(handles: Vec<AcceptedBulkStream>) {
+fn keep_bulk_handles_until_peer_closes(handles: Vec<BulkDataStream>) {
     if handles.is_empty() {
         return;
     }
@@ -283,25 +603,30 @@ fn keep_bulk_handles_until_peer_closes(handles: Vec<AcceptedBulkStream>) {
 }
 
 // ============================================================================
-// 2-Stage Overlapped QUIC Bulk Stripe Workers (Stream Mode)
+// 2-Stage Overlapped Unified Bulk Stripe Workers (Stream Mode, Dynamic Work-Stealing)
 // ============================================================================
 
-/// Sends a contiguous slice of fixed-size blocks over one dedicated raw QUIC bulk stream.
+/// Sends fixed-size blocks claimed dynamically from a shared work-stealing queue over one
+/// unified [`BulkDataStream`] (PQ-TCP or QUIC).
 ///
-/// Stage 1 (`spawn_blocking`): `pread` -> BLAKE3 block CV -> adaptive Zstd -> slab-backed `Bytes`.
-/// Stage 2 (async): zero-copy `send.write_chunk(bytes)` -> sentinel -> `send.finish()`.
-/// Returns `stream` so the caller can keep dedicated bulk QUIC connections alive until `Complete`.
+/// Stage 1 (`spawn_blocking`): dynamic `next_idx.fetch_add(1)` -> `pread` -> BLAKE3 block CV ->
+/// adaptive Zstd -> slab-backed `Bytes`.
+/// Stage 2 (async): zero-copy `stream.write_chunk(packet)` -> `stream.finish_with_sentinel(&sentinel)`.
+/// Returns `stream` so the caller can sample QUIC `ConnectionStats` and keep dedicated connections
+/// alive until `Complete`.
+#[allow(clippy::too_many_arguments)]
 async fn send_stream_blocks_bulk_stripe(
-    mut stream: AcceptedBulkStream,
+    mut stream: BulkDataStream,
     src_file: Arc<File>,
     file_size: u64,
     block_size: u32,
-    block_indices: Vec<u32>,
+    work_queue: Arc<Vec<u32>>,
+    next_idx: Arc<AtomicUsize>,
     use_zstd: bool,
     magic_hint: Vec<u8>,
-) -> Result<(Vec<(u32, [u8; 32])>, u64, AcceptedBulkStream)> {
+) -> Result<(Vec<(u32, [u8; 32])>, u64, BulkDataStream)> {
     let (tx, mut rx) = mpsc::channel::<(u32, [u8; 32], u64, Bytes)>(STRIPE_PIPELINE_DEPTH);
-    let expected_len = block_indices.len();
+    let queue_len = work_queue.len();
 
     let producer = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut comp = if use_zstd {
@@ -316,11 +641,15 @@ async fn send_stream_blocks_bulk_stripe(
         let mut raw_buf = vec![0u8; block_size as usize];
         let mut comp_buf = Vec::new();
         let unit_cap = BULK_BLOCK_HEADER_LEN + block_size as usize;
-        let slab_blocks = block_indices.len().clamp(1, STRIPE_PIPELINE_DEPTH);
+        let slab_blocks = queue_len.clamp(1, STRIPE_PIPELINE_DEPTH);
         let slab_cap = slab_blocks * unit_cap;
         let mut wire_slab = BytesMut::with_capacity(slab_cap);
 
-        for block_index in block_indices {
+        loop {
+            let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(&block_index) = work_queue.get(pos) else {
+                break;
+            };
             let raw_len = expected_block_len(file_size, block_size, block_index)
                 .ok_or_else(|| anyhow!("block_index {block_index} out of bounds"))?;
             let offset = u64::from(block_index) * u64::from(block_size);
@@ -365,13 +694,12 @@ async fn send_stream_blocks_bulk_stripe(
         Ok(())
     });
 
-    let mut cvs = Vec::with_capacity(expected_len);
+    let mut cvs = Vec::new();
     let mut wire_bytes: u64 = 0;
 
     let write_res: Result<()> = async {
         while let Some((block_index, cv, wire_len, packet)) = rx.recv().await {
             stream
-                .send
                 .write_chunk(packet)
                 .await
                 .map_err(|e| anyhow!("bulk stream write error: {e}"))?;
@@ -380,13 +708,8 @@ async fn send_stream_blocks_bulk_stripe(
         }
         let sentinel = encode_bulk_block_header(&BulkBlockHeader::sentinel());
         stream
-            .send
-            .write_chunk(Bytes::copy_from_slice(&sentinel))
+            .finish_with_sentinel(&sentinel)
             .await
-            .map_err(|e| anyhow!("bulk stream sentinel write error: {e}"))?;
-        stream
-            .send
-            .finish()
             .map_err(|e| anyhow!("bulk stream finish error: {e}"))?;
         Ok(())
     }
@@ -402,20 +725,18 @@ async fn send_stream_blocks_bulk_stripe(
     Ok((cvs, wire_bytes, stream))
 }
 
-/// Receives fixed-size blocks from one dedicated raw QUIC bulk stream until the sentinel header.
+/// Receives fixed-size blocks from one unified [`BulkDataStream`] (PQ-TCP or QUIC) until the
+/// sentinel header.
 ///
 /// Uses a bounded buffer-recycling pool (`STRIPE_PIPELINE_DEPTH + 1` pre-allocated `Vec<u8>`s)
 /// to eliminate per-block 1 MiB `mmap`/`munmap` and page-fault churn.
-/// Stage 1 (async): reads 21-byte `BulkBlockHeader` + `payload_len` bytes into a recycled buffer.
-/// Stage 2 (`spawn_blocking`): adaptive decompress -> BLAKE3 block CV -> lock-free `pwrite` ->
-/// brief mutex lock to record CV & bitmap bit -> returns buffer to pool.
 async fn recv_stream_blocks_bulk_stripe(
-    mut stream: AcceptedBulkStream,
+    mut stream: BulkDataStream,
     staging_file: Arc<File>,
     receiver: Arc<StdMutex<Option<StreamReceiver>>>,
     file_size: u64,
     block_size: u32,
-) -> Result<AcceptedBulkStream> {
+) -> Result<BulkDataStream> {
     let max_blocks_in_file = if file_size == 0 {
         1
     } else {
@@ -481,7 +802,6 @@ async fn recv_stream_blocks_bulk_stripe(
         let mut hdr_buf = [0u8; BULK_BLOCK_HEADER_LEN];
         loop {
             stream
-                .recv
                 .read_exact(&mut hdr_buf)
                 .await
                 .map_err(|e| anyhow!("bulk stream header read error: {e}"))?;
@@ -528,7 +848,6 @@ async fn recv_stream_blocks_bulk_stripe(
             };
             payload.resize(payload_len, 0);
             stream
-                .recv
                 .read_exact(&mut payload)
                 .await
                 .map_err(|e| anyhow!("bulk stream payload read error: {e}"))?;
@@ -553,17 +872,18 @@ async fn recv_stream_blocks_bulk_stripe(
 }
 
 // ============================================================================
-// 2-Stage Overlapped QUIC Bulk Stripe Workers (Delta Mode)
+// 2-Stage Overlapped Unified Bulk Stripe Workers (Delta Mode, Dynamic Work-Stealing)
 // ============================================================================
 
 async fn send_delta_chunks_bulk_stripe(
-    mut stream: AcceptedBulkStream,
+    mut stream: BulkDataStream,
     src_file: Arc<File>,
     manifest: Arc<FileManifest>,
-    chunk_indices: Vec<u32>,
+    work_queue: Arc<Vec<u32>>,
+    next_idx: Arc<AtomicUsize>,
     use_zstd: bool,
     magic_hint: Vec<u8>,
-) -> Result<(u64, AcceptedBulkStream)> {
+) -> Result<(u64, BulkDataStream)> {
     let (tx, mut rx) = mpsc::channel::<(u64, Bytes)>(STRIPE_PIPELINE_DEPTH);
 
     let producer = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -578,7 +898,11 @@ async fn send_delta_chunks_bulk_stripe(
         };
         let mut comp_buf = Vec::new();
 
-        for idx in chunk_indices {
+        loop {
+            let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(&idx) = work_queue.get(pos) else {
+                break;
+            };
             let meta = manifest
                 .chunks
                 .get(idx as usize)
@@ -618,7 +942,6 @@ async fn send_delta_chunks_bulk_stripe(
     let write_res: Result<()> = async {
         while let Some((wire_len, packet)) = rx.recv().await {
             stream
-                .send
                 .write_chunk(packet)
                 .await
                 .map_err(|e| anyhow!("bulk delta write error: {e}"))?;
@@ -626,13 +949,8 @@ async fn send_delta_chunks_bulk_stripe(
         }
         let sentinel = encode_bulk_delta_chunk_header(&BulkDeltaChunkHeader::sentinel());
         stream
-            .send
-            .write_chunk(Bytes::copy_from_slice(&sentinel))
+            .finish_with_sentinel(&sentinel)
             .await
-            .map_err(|e| anyhow!("bulk delta sentinel write error: {e}"))?;
-        stream
-            .send
-            .finish()
             .map_err(|e| anyhow!("bulk delta finish error: {e}"))?;
         Ok(())
     }
@@ -649,11 +967,11 @@ async fn send_delta_chunks_bulk_stripe(
 }
 
 async fn recv_delta_chunks_bulk_stripe(
-    mut stream: AcceptedBulkStream,
+    mut stream: BulkDataStream,
     staging_file: Arc<File>,
     manifest: Arc<FileManifest>,
     receiver: Arc<StdMutex<Option<DeltaReceiver>>>,
-) -> Result<(u32, AcceptedBulkStream)> {
+) -> Result<(u32, BulkDataStream)> {
     let pool_size = STRIPE_PIPELINE_DEPTH + 1;
     let init_cap = manifest
         .chunks
@@ -737,7 +1055,6 @@ async fn recv_delta_chunks_bulk_stripe(
         let mut hdr_buf = [0u8; BULK_DELTA_CHUNK_HEADER_LEN];
         loop {
             stream
-                .recv
                 .read_exact(&mut hdr_buf)
                 .await
                 .map_err(|e| anyhow!("bulk delta header read error: {e}"))?;
@@ -765,7 +1082,6 @@ async fn recv_delta_chunks_bulk_stripe(
             };
             payload.resize(payload_len, 0);
             stream
-                .recv
                 .read_exact(&mut payload)
                 .await
                 .map_err(|e| anyhow!("bulk delta payload read error: {e}"))?;
@@ -790,7 +1106,7 @@ async fn recv_delta_chunks_bulk_stripe(
 }
 
 // ============================================================================
-// Multi-Stripe Bulk Coordinator Helpers
+// Multi-Stripe Bulk Coordinator Helpers (Dynamic Work-Stealing)
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -799,17 +1115,21 @@ async fn send_stream_blocks_all_stripes_client(
     transfer_id: u64,
     stream_token: [u8; 16],
     stripe_count: u16,
+    pref: BulkTransportPreference,
+    server_tcp_bulk: bool,
+    server_quic_bulk: bool,
     src_file: Arc<File>,
     file_size: u64,
     block_size: u32,
-    missing_blocks: &[u32],
+    missing_blocks: Vec<u32>,
     skipped_blocks: Vec<u32>,
     use_zstd: bool,
-) -> Result<([u8; 32], u64, Vec<AcceptedBulkStream>)> {
+) -> Result<([u8; 32], u64, Vec<BulkDataStream>)> {
     let magic_hint = read_magic_header(&src_file, file_size);
-    let slices = partition_contiguous(missing_blocks, stripe_count);
+    let work_queue = Arc::new(missing_blocks);
+    let next_idx = Arc::new(AtomicUsize::new(0));
 
-    // Hash any already-resumed blocks in parallel while stripes stream over QUIC.
+    // Hash any already-resumed blocks in parallel while stripes stream over the network.
     let skipped_task = if !skipped_blocks.is_empty() {
         let f = Arc::clone(&src_file);
         Some(tokio::task::spawn_blocking(move || {
@@ -819,23 +1139,29 @@ async fn send_stream_blocks_all_stripes_client(
         None
     };
 
-    // Spawn all stripes concurrently so stripe 0 starts pushing on the warm primary QUIC carrier
-    // at t = 0 while stripes 1..N-1 perform parallel QUIC handshakes in 1 RTT!
+    // Spawn all stripes concurrently sharing the dynamic work-stealing cursor so healthy
+    // stripes immediately absorb work and eliminate any straggler tail!
     let mut join_set = JoinSet::new();
-    for (stripe_idx, slice) in slices.into_iter().enumerate() {
+    for stripe_idx in 0..stripe_count {
         let hdr = BulkStreamHeader {
             transfer_id,
-            stripe_idx: stripe_idx as u16,
+            stripe_idx,
             flags: BULK_FLAG_STREAM,
             stream_token,
         };
         let mux_c = Arc::clone(mux);
         let f = Arc::clone(&src_file);
+        let q = Arc::clone(&work_queue);
+        let cursor = Arc::clone(&next_idx);
         let hint = magic_hint.clone();
         join_set.spawn(async move {
-            let stream = mux_c.open_parallel_bulk_stream(&hdr).await?;
-            send_stream_blocks_bulk_stripe(stream, f, file_size, block_size, slice, use_zstd, hint)
-                .await
+            let stream =
+                open_bulk_stripe_client(&mux_c, &hdr, pref, server_tcp_bulk, server_quic_bulk)
+                    .await?;
+            send_stream_blocks_bulk_stripe(
+                stream, f, file_size, block_size, q, cursor, use_zstd, hint,
+            )
+            .await
         });
     }
 
@@ -867,7 +1193,7 @@ async fn send_stream_blocks_all_stripes_client(
 }
 
 async fn accept_and_recv_stream_stripes_server(
-    mut bulk_rx: mpsc::Receiver<AcceptedBulkStream>,
+    mut bulk_rx: mpsc::Receiver<BulkDataStream>,
     stripe_count: u16,
     staging_file: Arc<File>,
     receiver: Arc<StdMutex<Option<StreamReceiver>>>,
@@ -880,8 +1206,8 @@ async fn accept_and_recv_stream_stripes_server(
     for _ in 0..stripe_count {
         let stream = tokio::time::timeout(BULK_STREAM_ACCEPT_TIMEOUT, bulk_rx.recv())
             .await
-            .map_err(|_| anyhow!("timed out waiting for client QUIC bulk upload stripe"))?
-            .ok_or_else(|| anyhow!("QUIC bulk stream acceptor closed before all stripes arrived"))?;
+            .map_err(|_| anyhow!("timed out waiting for client bulk upload stripe"))?
+            .ok_or_else(|| anyhow!("bulk stream acceptor closed before all stripes arrived"))?;
         let s_idx = usize::from(stream.header.stripe_idx);
         if s_idx >= usize::from(stripe_count) || seen[s_idx] {
             bail!("invalid or duplicate bulk stripe_idx {}", stream.header.stripe_idx);
@@ -904,20 +1230,19 @@ async fn accept_and_recv_stream_stripes_server(
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_and_send_stream_stripes_server(
-    mut bulk_rx: mpsc::Receiver<AcceptedBulkStream>,
+    mut bulk_rx: mpsc::Receiver<BulkDataStream>,
     stripe_count: u16,
     src_file: Arc<File>,
     file_size: u64,
     block_size: u32,
-    missing_blocks: &[u32],
+    missing_blocks: Vec<u32>,
     skipped_blocks: Vec<u32>,
     use_zstd: bool,
-) -> Result<([u8; 32], u64, Vec<AcceptedBulkStream>)> {
+) -> Result<([u8; 32], u64, Vec<BulkDataStream>)> {
     let magic_hint = read_magic_header(&src_file, file_size);
-    let mut slices: Vec<Option<Vec<u32>>> = partition_contiguous(missing_blocks, stripe_count)
-        .into_iter()
-        .map(Some)
-        .collect();
+    let work_queue = Arc::new(missing_blocks);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let mut seen = vec![false; usize::from(stripe_count)];
 
     let skipped_task = if !skipped_blocks.is_empty() {
         let f = Arc::clone(&src_file);
@@ -932,18 +1257,25 @@ async fn accept_and_send_stream_stripes_server(
     for _ in 0..stripe_count {
         let stream = tokio::time::timeout(BULK_STREAM_ACCEPT_TIMEOUT, bulk_rx.recv())
             .await
-            .map_err(|_| anyhow!("timed out waiting for client QUIC bulk download stripe"))?
-            .ok_or_else(|| anyhow!("QUIC bulk stream acceptor closed before all stripes arrived"))?;
+            .map_err(|_| anyhow!("timed out waiting for client bulk download stripe"))?
+            .ok_or_else(|| anyhow!("bulk stream acceptor closed before all stripes arrived"))?;
         let s_idx = usize::from(stream.header.stripe_idx);
-        let slice = slices
-            .get_mut(s_idx)
-            .and_then(Option::take)
-            .ok_or_else(|| anyhow!("invalid or duplicate bulk stripe_idx {}", stream.header.stripe_idx))?;
+        if s_idx >= usize::from(stripe_count) || seen[s_idx] {
+            bail!(
+                "invalid or duplicate bulk stripe_idx {}",
+                stream.header.stripe_idx
+            );
+        }
+        seen[s_idx] = true;
         let f = Arc::clone(&src_file);
+        let q = Arc::clone(&work_queue);
+        let cursor = Arc::clone(&next_idx);
         let hint = magic_hint.clone();
         join_set.spawn(async move {
-            send_stream_blocks_bulk_stripe(stream, f, file_size, block_size, slice, use_zstd, hint)
-                .await
+            send_stream_blocks_bulk_stripe(
+                stream, f, file_size, block_size, q, cursor, use_zstd, hint,
+            )
+            .await
         });
     }
 
@@ -980,13 +1312,14 @@ async fn open_and_recv_stream_stripes_client(
     transfer_id: u64,
     stream_token: [u8; 16],
     stripe_count: u16,
+    pref: BulkTransportPreference,
+    server_tcp_bulk: bool,
+    server_quic_bulk: bool,
     staging_file: Arc<File>,
     receiver: Arc<StdMutex<Option<StreamReceiver>>>,
     file_size: u64,
     block_size: u32,
-) -> Result<Vec<AcceptedBulkStream>> {
-    // Open all parallel bulk stripes concurrently (stripe 0 on warm primary carrier at t = 0,
-    // stripes 1..N-1 on dedicated parallel QUIC connections in 1 RTT).
+) -> Result<Vec<BulkDataStream>> {
     let mut join_set = JoinSet::new();
     for stripe_idx in 0..stripe_count {
         let hdr = BulkStreamHeader {
@@ -999,9 +1332,10 @@ async fn open_and_recv_stream_stripes_client(
         let sf = Arc::clone(&staging_file);
         let rx_ref = Arc::clone(&receiver);
         join_set.spawn(async move {
-            let mut stream = mux_c.open_parallel_bulk_stream(&hdr).await?;
-            // Client sends only the 29-byte header on download bulk streams; clean half-close send side.
-            let _ = stream.send.finish();
+            let mut stream =
+                open_bulk_stripe_client(&mux_c, &hdr, pref, server_tcp_bulk, server_quic_bulk)
+                    .await?;
+            stream.half_close_send_after_header().await?;
             recv_stream_blocks_bulk_stripe(stream, sf, rx_ref, file_size, block_size).await
         });
     }
@@ -1461,7 +1795,7 @@ fn spawn_reusable_copy_if_needed(
 // ============================================================================
 
 /// Perform a high-speed upload (`is_upload = true`) or download (`is_upload = false`)
-/// using Protocol v2 (zero-scan streaming + adaptive Zstd + parallel QUIC bulk stripes,
+/// using Protocol v2 (zero-scan streaming + adaptive Zstd + unified PQ-TCP / QUIC bulk stripes,
 /// automatic FastCDC delta sync for existing targets, pipelined H2/stdio fallback) with
 /// automatic backwards-compatible fallback to legacy v1 servers.
 pub async fn run_file_copy(
@@ -1471,22 +1805,80 @@ pub async fn run_file_copy(
     is_upload: bool,
     profile: ChunkProfile,
 ) -> Result<TransferStats> {
-    profile.validate()?;
+    run_file_copy_with_options(
+        mux,
+        src,
+        dst,
+        is_upload,
+        FileCopyOptions::with_profile(profile),
+    )
+    .await
+    .map(|report| report.stats)
+}
+
+/// Perform a high-speed file copy with explicit transport and stripe options, returning both
+/// [`TransferStats`] and rich per-phase / QUIC [`FileCopyTelemetry`].
+pub async fn run_file_copy_with_options(
+    mux: Arc<ClientSessionMux>,
+    src: &Path,
+    dst: &Path,
+    is_upload: bool,
+    opts: FileCopyOptions,
+) -> Result<FileCopyReport> {
+    opts.profile.validate()?;
     if is_upload {
-        match run_file_upload_v2(Arc::clone(&mux), src, dst, profile).await {
-            Ok(stats) => Ok(stats),
+        match run_file_upload_v2(Arc::clone(&mux), src, dst, opts).await {
+            Ok(report) => Ok(report),
             Err((err, allow_v1_fallback)) if allow_v1_fallback && should_fallback_to_v1(&err) => {
                 debug!(error = %err, "remote nshd rejected FileSync v2; falling back to legacy v1 upload");
-                run_file_upload_v1(mux, src, dst, profile).await
+                let t0 = Instant::now();
+                let primary_before = mux.active_quic_stats().await;
+                let stats = run_file_upload_v1(Arc::clone(&mux), src, dst, opts.profile).await?;
+                let primary_after = mux.active_quic_stats().await;
+                let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let telemetry = build_telemetry(
+                    BulkTransportKind::L55Fallback,
+                    "v1-delta",
+                    0,
+                    0.0,
+                    total_ms,
+                    0.0,
+                    total_ms,
+                    stats.total_bytes,
+                    stats.bytes_transferred,
+                    primary_before,
+                    primary_after,
+                    &[],
+                );
+                Ok(FileCopyReport { stats, telemetry })
             }
             Err((err, _)) => Err(err),
         }
     } else {
-        match run_file_download_v2(Arc::clone(&mux), src, dst, profile).await {
-            Ok(stats) => Ok(stats),
+        match run_file_download_v2(Arc::clone(&mux), src, dst, opts).await {
+            Ok(report) => Ok(report),
             Err((err, allow_v1_fallback)) if allow_v1_fallback && should_fallback_to_v1(&err) => {
                 debug!(error = %err, "remote nshd rejected FileSync v2; falling back to legacy v1 download");
-                run_file_download_v1(mux, src, dst, profile).await
+                let t0 = Instant::now();
+                let primary_before = mux.active_quic_stats().await;
+                let stats = run_file_download_v1(Arc::clone(&mux), src, dst, opts.profile).await?;
+                let primary_after = mux.active_quic_stats().await;
+                let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let telemetry = build_telemetry(
+                    BulkTransportKind::L55Fallback,
+                    "v1-delta",
+                    0,
+                    0.0,
+                    total_ms,
+                    0.0,
+                    total_ms,
+                    stats.total_bytes,
+                    stats.bytes_transferred,
+                    primary_before,
+                    primary_after,
+                    &[],
+                );
+                Ok(FileCopyReport { stats, telemetry })
             }
             Err((err, _)) => Err(err),
         }
@@ -1497,8 +1889,12 @@ async fn run_file_upload_v2(
     mux: Arc<ClientSessionMux>,
     local_src: &Path,
     remote_dst: &Path,
-    profile: ChunkProfile,
-) -> std::result::Result<TransferStats, (anyhow::Error, bool)> {
+    opts: FileCopyOptions,
+) -> std::result::Result<FileCopyReport, (anyhow::Error, bool)> {
+    let t_total = Instant::now();
+    let primary_before = mux.active_quic_stats().await;
+    let profile = opts.profile;
+
     // Open local file once and compute <0.1 ms quick_sig (ZERO upfront full-file scan!).
     let src_path_owned = local_src.to_path_buf();
     let (src_file, file_size, quick_sig) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1517,7 +1913,8 @@ async fn run_file_upload_v2(
         .await
         .map_err(|e| (e, false))?;
 
-    let client_flags = SYNC_FLAG_ZSTD | if mux.has_quic_bulk() { SYNC_FLAG_QUIC_BULK } else { 0 };
+    let client_flags = build_client_hello_flags(&mux, opts);
+    let stripe_hint = decode_stripe_hint(client_flags);
 
     let hello_res: Result<FileSyncMessage> = async {
         let hello = FileSyncMessage::HelloV2 {
@@ -1548,7 +1945,7 @@ async fn run_file_upload_v2(
         }
     };
 
-    let result: Result<TransferStats> = async {
+    let result: Result<FileCopyReport> = async {
         let FileSyncMessage::ModeSelect {
             mode,
             flags: neg_flags,
@@ -1564,15 +1961,19 @@ async fn run_file_upload_v2(
         };
 
         let use_zstd = (neg_flags & SYNC_FLAG_ZSTD) != 0;
-        let use_quic_bulk = (neg_flags & SYNC_FLAG_QUIC_BULK) != 0 && mux.has_quic_bulk();
+        let server_tcp_bulk = (neg_flags & SYNC_FLAG_TCP_BULK) != 0 && mux.has_tcp_bulk();
+        let server_quic_bulk = (neg_flags & SYNC_FLAG_QUIC_BULK) != 0 && mux.has_quic_bulk();
+        let has_bulk = server_tcp_bulk || server_quic_bulk;
 
         match mode {
             SYNC_MODE_STREAM => {
                 validate_stream_block_size(block_size)?;
                 let (missing_blocks, skipped_blocks) =
                     build_missing_and_skipped_blocks(file_size, block_size, &have_bitmap)?;
+                let handshake_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-                let (total_hash, wire_bytes_sent, _bulk_handles) = if file_size == 0 {
+                let t_data = Instant::now();
+                let (total_hash, wire_bytes_sent, bulk_handles) = if file_size == 0 {
                     (*blake3::hash(b"").as_bytes(), 0u64, Vec::new())
                 } else if missing_blocks.is_empty() {
                     // 100% of blocks already exist on server; just compute BLAKE3 tree hash.
@@ -1588,16 +1989,19 @@ async fn run_file_upload_v2(
                     .await
                     .map_err(|e| anyhow!("full-resume hash worker panicked: {e}"))??;
                     (total_hash, 0u64, Vec::new())
-                } else if use_quic_bulk && stripe_count > 0 {
+                } else if has_bulk && stripe_count > 0 {
                     send_stream_blocks_all_stripes_client(
                         &mux,
                         transfer_id,
                         stream_token,
                         stripe_count,
+                        opts.bulk_transport,
+                        server_tcp_bulk,
+                        server_quic_bulk,
                         Arc::clone(&src_file),
                         file_size,
                         block_size,
-                        &missing_blocks,
+                        missing_blocks,
                         skipped_blocks,
                         use_zstd,
                     )
@@ -1639,13 +2043,24 @@ async fn run_file_upload_v2(
                     .encode(),
                 })
                 .await?;
+                let data_ms = t_data.elapsed().as_secs_f64() * 1000.0;
 
+                let t_fin = Instant::now();
                 let complete = match recv_filesync_msg(&mut rx).await? {
                     FileSyncMessage::Complete(c) => c,
                     other => bail!("expected Complete from server, got {other:?}"),
                 };
-                // Dedicated bulk connections can now close cleanly after server confirmed 100% completion.
-                drop(_bulk_handles);
+                let finalize_sync_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+
+                // Sample transport & QUIC stats right BEFORE dropping bulk handles!
+                let actual_transport = determine_actual_transport(&bulk_handles);
+                let used_stripes = bulk_handles.len() as u16;
+                let dedicated_quic: Vec<quinn::ConnectionStats> = bulk_handles
+                    .iter()
+                    .filter_map(BulkDataStream::quic_connection_stats)
+                    .collect();
+                let primary_after = mux.active_quic_stats().await;
+                drop(bulk_handles);
 
                 if complete.total_hash != total_hash {
                     bail!(
@@ -1655,7 +2070,7 @@ async fn run_file_upload_v2(
                     );
                 }
 
-                Ok(TransferStats {
+                let stats = TransferStats {
                     total_bytes: complete.total_bytes,
                     bytes_transferred: complete.bytes_transferred,
                     chunks_reused: complete.chunks_reused,
@@ -1664,7 +2079,23 @@ async fn run_file_upload_v2(
                         complete.total_bytes,
                         complete.bytes_transferred,
                     ),
-                })
+                };
+                let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+                let telemetry = build_telemetry(
+                    actual_transport,
+                    "stream",
+                    used_stripes,
+                    handshake_ms,
+                    data_ms,
+                    finalize_sync_ms,
+                    total_ms,
+                    stats.total_bytes,
+                    stats.bytes_transferred,
+                    primary_before,
+                    primary_after,
+                    &dedicated_quic,
+                );
+                Ok(FileCopyReport { stats, telemetry })
             }
             SYNC_MODE_DELTA => {
                 // Server already kicked off existing-file manifest computation in parallel!
@@ -1688,29 +2119,47 @@ async fn run_file_upload_v2(
                     FileSyncMessage::NeedChunks(n) => n,
                     other => bail!("expected NeedChunks from server, got {other:?}"),
                 };
+                let handshake_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-                let actual_stripes =
-                    choose_delta_stripe_count(use_quic_bulk, stripe_count, need.missing_chunks.len());
+                let actual_stripes = choose_delta_stripe_count(
+                    has_bulk,
+                    stripe_count,
+                    stripe_hint,
+                    need.missing_chunks.len(),
+                );
 
+                let t_data = Instant::now();
                 let mut bulk_handles = Vec::new();
                 if actual_stripes > 0 {
                     let magic_hint = read_magic_header(&src_file, manifest.file_size);
-                    let slices = partition_contiguous(&need.missing_chunks, actual_stripes);
+                    let work_queue = Arc::new(need.missing_chunks);
+                    let next_idx = Arc::new(AtomicUsize::new(0));
                     let mut join_set = JoinSet::new();
-                    for (stripe_idx, slice) in slices.into_iter().enumerate() {
+                    for stripe_idx in 0..actual_stripes {
                         let hdr = BulkStreamHeader {
                             transfer_id,
-                            stripe_idx: stripe_idx as u16,
+                            stripe_idx,
                             flags: BULK_FLAG_DELTA,
                             stream_token,
                         };
                         let mux_c = Arc::clone(&mux);
                         let f = Arc::clone(&src_file);
                         let m = Arc::clone(&manifest);
+                        let q = Arc::clone(&work_queue);
+                        let cursor = Arc::clone(&next_idx);
                         let hint = magic_hint.clone();
+                        let pref = opts.bulk_transport;
                         join_set.spawn(async move {
-                            let stream = mux_c.open_parallel_bulk_stream(&hdr).await?;
-                            send_delta_chunks_bulk_stripe(stream, f, m, slice, use_zstd, hint).await
+                            let stream = open_bulk_stripe_client(
+                                &mux_c,
+                                &hdr,
+                                pref,
+                                server_tcp_bulk,
+                                server_quic_bulk,
+                            )
+                            .await?;
+                            send_delta_chunks_bulk_stripe(stream, f, m, q, cursor, use_zstd, hint)
+                                .await
                         });
                     }
                     while let Some(res) = join_set.join_next().await {
@@ -1741,11 +2190,22 @@ async fn run_file_upload_v2(
                     )
                     .await?;
                 }
+                let data_ms = t_data.elapsed().as_secs_f64() * 1000.0;
 
+                let t_fin = Instant::now();
                 let complete = match recv_filesync_msg(&mut rx).await? {
                     FileSyncMessage::Complete(c) => c,
                     other => bail!("expected Complete from server, got {other:?}"),
                 };
+                let finalize_sync_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+
+                let actual_transport = determine_actual_transport(&bulk_handles);
+                let used_stripes = bulk_handles.len() as u16;
+                let dedicated_quic: Vec<quinn::ConnectionStats> = bulk_handles
+                    .iter()
+                    .filter_map(BulkDataStream::quic_connection_stats)
+                    .collect();
+                let primary_after = mux.active_quic_stats().await;
                 drop(bulk_handles);
 
                 if complete.total_hash != manifest.total_hash {
@@ -1756,7 +2216,7 @@ async fn run_file_upload_v2(
                     );
                 }
 
-                Ok(TransferStats {
+                let stats = TransferStats {
                     total_bytes: complete.total_bytes,
                     bytes_transferred: complete.bytes_transferred,
                     chunks_reused: complete.chunks_reused,
@@ -1765,7 +2225,23 @@ async fn run_file_upload_v2(
                         complete.total_bytes,
                         complete.bytes_transferred,
                     ),
-                })
+                };
+                let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+                let telemetry = build_telemetry(
+                    actual_transport,
+                    "delta",
+                    used_stripes,
+                    handshake_ms,
+                    data_ms,
+                    finalize_sync_ms,
+                    total_ms,
+                    stats.total_bytes,
+                    stats.bytes_transferred,
+                    primary_before,
+                    primary_after,
+                    &dedicated_quic,
+                );
+                Ok(FileCopyReport { stats, telemetry })
             }
             other => bail!("unsupported FileSync mode {other}"),
         }
@@ -1780,8 +2256,12 @@ async fn run_file_download_v2(
     mux: Arc<ClientSessionMux>,
     remote_src: &Path,
     local_dst: &Path,
-    profile: ChunkProfile,
-) -> std::result::Result<TransferStats, (anyhow::Error, bool)> {
+    opts: FileCopyOptions,
+) -> std::result::Result<FileCopyReport, (anyhow::Error, bool)> {
+    let t_total = Instant::now();
+    let primary_before = mux.active_quic_stats().await;
+    let profile = opts.profile;
+
     // Probe local destination state with zero full-file scan.
     let dst_probe = local_dst.to_path_buf();
     let (dst_exists_hint, hint_size, hint_block_size, hint_sig, hint_bitmap) =
@@ -1803,7 +2283,8 @@ async fn run_file_download_v2(
         .await
         .map_err(|e| (e, false))?;
 
-    let client_flags = SYNC_FLAG_ZSTD | if mux.has_quic_bulk() { SYNC_FLAG_QUIC_BULK } else { 0 };
+    let client_flags = build_client_hello_flags(&mux, opts);
+    let stripe_hint = decode_stripe_hint(client_flags);
 
     let hello_res: Result<FileSyncMessage> = async {
         let hello = FileSyncMessage::HelloV2 {
@@ -1834,7 +2315,7 @@ async fn run_file_download_v2(
         }
     };
 
-    let result: Result<TransferStats> = async {
+    let result: Result<FileCopyReport> = async {
         let FileSyncMessage::ModeSelect {
             mode,
             flags: neg_flags,
@@ -1850,7 +2331,9 @@ async fn run_file_download_v2(
             bail!("expected ModeSelect from server, got {mode_msg:?}");
         };
 
-        let use_quic_bulk = (neg_flags & SYNC_FLAG_QUIC_BULK) != 0 && mux.has_quic_bulk();
+        let server_tcp_bulk = (neg_flags & SYNC_FLAG_TCP_BULK) != 0 && mux.has_tcp_bulk();
+        let server_quic_bulk = (neg_flags & SYNC_FLAG_QUIC_BULK) != 0 && mux.has_quic_bulk();
+        let has_bulk = server_tcp_bulk || server_quic_bulk;
 
         match mode {
             SYNC_MODE_STREAM => {
@@ -1861,8 +2344,10 @@ async fn run_file_download_v2(
                 })
                 .await
                 .map_err(|e| anyhow!("StreamReceiver open worker panicked: {e}"))??;
+                let handshake_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-                let (final_receiver, end_info, _bulk_handles) = if use_quic_bulk && stripe_count > 0 {
+                let t_data = Instant::now();
+                let (final_receiver, end_info, bulk_handles) = if has_bulk && stripe_count > 0 {
                     let staging_file = receiver.staging_file();
                     let shared_rx = Arc::new(StdMutex::new(Some(receiver)));
 
@@ -1871,6 +2356,9 @@ async fn run_file_download_v2(
                         transfer_id,
                         stream_token,
                         stripe_count,
+                        opts.bulk_transport,
+                        server_tcp_bulk,
+                        server_quic_bulk,
                         staging_file,
                         Arc::clone(&shared_rx),
                         file_size,
@@ -1897,6 +2385,15 @@ async fn run_file_download_v2(
                     let (r, info) = recv_stream_blocks_pipelined(&mut rx, receiver).await?;
                     (r, info, Vec::new())
                 };
+                let data_ms = t_data.elapsed().as_secs_f64() * 1000.0;
+
+                let actual_transport = determine_actual_transport(&bulk_handles);
+                let used_stripes = bulk_handles.len() as u16;
+                let dedicated_quic: Vec<quinn::ConnectionStats> = bulk_handles
+                    .iter()
+                    .filter_map(BulkDataStream::quic_connection_stats)
+                    .collect();
+                let primary_after = mux.active_quic_stats().await;
 
                 if end_info.total_bytes != file_size {
                     bail!(
@@ -1905,12 +2402,14 @@ async fn run_file_download_v2(
                     );
                 }
 
+                let t_fin = Instant::now();
                 let expected_hash = end_info.total_hash;
                 let stats = tokio::task::spawn_blocking(move || {
                     final_receiver.finalize(expected_hash)
                 })
                 .await
                 .map_err(|e| anyhow!("StreamReceiver finalize worker panicked: {e}"))??;
+                let finalize_sync_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
 
                 // Notify server of verified receipt (pipelined so zero extra client RTT).
                 let _ = mux
@@ -1929,8 +2428,24 @@ async fn run_file_download_v2(
                         QosTier::Tier5Background,
                     )
                     .await;
+                drop(bulk_handles);
 
-                Ok(stats)
+                let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+                let telemetry = build_telemetry(
+                    actual_transport,
+                    "stream",
+                    used_stripes,
+                    handshake_ms,
+                    data_ms,
+                    finalize_sync_ms,
+                    total_ms,
+                    stats.total_bytes,
+                    stats.bytes_transferred,
+                    primary_before,
+                    primary_after,
+                    &dedicated_quic,
+                );
+                Ok(FileCopyReport { stats, telemetry })
             }
             SYNC_MODE_DELTA => {
                 // Start scanning existing local_dst in parallel while waiting for server's Manifest!
@@ -1977,10 +2492,12 @@ async fn run_file_download_v2(
                     .encode(),
                 })
                 .await?;
+                let handshake_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
                 let staging_file = receiver.staging_file();
                 let shared_rx = Arc::new(StdMutex::new(Some(receiver)));
 
+                let t_data = Instant::now();
                 // Copy reusable chunks from local_dst into staging IN PARALLEL with network!
                 let copy_task = spawn_reusable_copy_if_needed(
                     Arc::clone(&staging_file),
@@ -1989,8 +2506,12 @@ async fn run_file_download_v2(
                     &plan,
                 );
 
-                let actual_stripes =
-                    choose_delta_stripe_count(use_quic_bulk, stripe_count, plan.missing_chunks.len());
+                let actual_stripes = choose_delta_stripe_count(
+                    has_bulk,
+                    stripe_count,
+                    stripe_hint,
+                    plan.missing_chunks.len(),
+                );
 
                 let mut bulk_handles = Vec::new();
                 let net_res: Result<()> = if actual_stripes > 0 {
@@ -2006,9 +2527,17 @@ async fn run_file_download_v2(
                         let sf = Arc::clone(&staging_file);
                         let m = Arc::clone(&src_manifest);
                         let r_ref = Arc::clone(&shared_rx);
+                        let pref = opts.bulk_transport;
                         join_set.spawn(async move {
-                            let mut stream = mux_c.open_parallel_bulk_stream(&hdr).await?;
-                            let _ = stream.send.finish();
+                            let mut stream = open_bulk_stripe_client(
+                                &mux_c,
+                                &hdr,
+                                pref,
+                                server_tcp_bulk,
+                                server_quic_bulk,
+                            )
+                            .await?;
+                            stream.half_close_send_after_header().await?;
                             recv_delta_chunks_bulk_stripe(stream, sf, m, r_ref).await
                         });
                     }
@@ -2060,6 +2589,7 @@ async fn run_file_download_v2(
                     ),
                     None => None,
                 };
+                let data_ms = t_data.elapsed().as_secs_f64() * 1000.0;
 
                 if let Err(err) = net_res {
                     flush_delta_receiver_meta(&shared_rx);
@@ -2085,10 +2615,18 @@ async fn run_file_download_v2(
                     return Err(e);
                 }
 
-                // Consume server's Complete message (best-effort) before closing dedicated bulk handles.
+                // Consume server's Complete message (best-effort) before sampling & closing bulk handles.
                 let _ = recv_filesync_msg(&mut rx).await;
+                let actual_transport = determine_actual_transport(&bulk_handles);
+                let used_stripes = bulk_handles.len() as u16;
+                let dedicated_quic: Vec<quinn::ConnectionStats> = bulk_handles
+                    .iter()
+                    .filter_map(BulkDataStream::quic_connection_stats)
+                    .collect();
+                let primary_after = mux.active_quic_stats().await;
                 drop(bulk_handles);
 
+                let t_fin = Instant::now();
                 let final_rx = shared_rx
                     .lock()
                     .map_err(|_| anyhow!("DeltaReceiver mutex poisoned"))?
@@ -2098,7 +2636,24 @@ async fn run_file_download_v2(
                 let stats = tokio::task::spawn_blocking(move || final_rx.finalize())
                     .await
                     .map_err(|e| anyhow!("DeltaReceiver finalize worker panicked: {e}"))??;
-                Ok(stats)
+                let finalize_sync_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+
+                let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+                let telemetry = build_telemetry(
+                    actual_transport,
+                    "delta",
+                    used_stripes,
+                    handshake_ms,
+                    data_ms,
+                    finalize_sync_ms,
+                    total_ms,
+                    stats.total_bytes,
+                    stats.bytes_transferred,
+                    primary_before,
+                    primary_after,
+                    &dedicated_quic,
+                );
+                Ok(FileCopyReport { stats, telemetry })
             }
             other => bail!("unsupported FileSync mode {other}"),
         }
@@ -2478,10 +3033,8 @@ async fn handle_server_upload_v2(
     .await
     .map_err(|e| anyhow!("dst probe panicked: {e}"))?;
 
-    let use_zstd = (client_flags & SYNC_FLAG_ZSTD) != 0;
-    let use_quic_bulk = (client_flags & SYNC_FLAG_QUIC_BULK) != 0 && transport.has_quic_bulk();
-    let negotiated_flags = (if use_zstd { SYNC_FLAG_ZSTD } else { 0 })
-        | (if use_quic_bulk { SYNC_FLAG_QUIC_BULK } else { 0 });
+    let (_, negotiated_flags, has_bulk) = negotiate_server_flags(client_flags, transport);
+    let stripe_hint = decode_stripe_hint(client_flags);
 
     if !use_delta {
         // ---- SYNC_MODE_STREAM (Zero upfront scan!) ----
@@ -2495,8 +3048,13 @@ async fn handle_server_upload_v2(
         let have_bitmap = receiver.have_bitmap();
         let (missing_blocks, _) =
             build_missing_and_skipped_blocks(file_size, block_size, &have_bitmap)?;
-        let stripe_count =
-            choose_stream_stripe_count(use_quic_bulk, file_size, block_size, missing_blocks.len());
+        let stripe_count = choose_stream_stripe_count(
+            has_bulk,
+            stripe_hint,
+            file_size,
+            block_size,
+            missing_blocks.len(),
+        );
 
         let (transfer_id, stream_token, bulk_rx_opt) = if stripe_count > 0 {
             let (tid, tok) = random_bulk_credentials()?;
@@ -2602,11 +3160,7 @@ async fn handle_server_upload_v2(
         Ok(())
     } else {
         // ---- SYNC_MODE_DELTA ----
-        let max_stripes = if use_quic_bulk {
-            BULK_STRIPE_COUNT_LARGE
-        } else {
-            0
-        };
+        let max_stripes = choose_delta_max_stripes(has_bulk, stripe_hint);
         let (transfer_id, stream_token, bulk_rx_opt) = if max_stripes > 0 {
             let (tid, tok) = random_bulk_credentials()?;
             let brx = transport.register_bulk_transfer(tid, tok).await?;
@@ -2688,8 +3242,12 @@ async fn handle_server_upload_v2(
                 &plan,
             );
 
-            let actual_stripes =
-                choose_delta_stripe_count(use_quic_bulk, max_stripes, plan.missing_chunks.len());
+            let actual_stripes = choose_delta_stripe_count(
+                has_bulk,
+                max_stripes,
+                stripe_hint,
+                plan.missing_chunks.len(),
+            );
 
             let net_res: Result<()> = if actual_stripes > 0 {
                 let mut bulk_rx = bulk_rx_opt
@@ -3040,10 +3598,8 @@ async fn handle_server_download_v2(
     .await
     .map_err(|e| anyhow!("remote source quick_sig worker panicked: {e}"))??;
 
-    let use_zstd = (client_flags & SYNC_FLAG_ZSTD) != 0;
-    let use_quic_bulk = (client_flags & SYNC_FLAG_QUIC_BULK) != 0 && transport.has_quic_bulk();
-    let negotiated_flags = (if use_zstd { SYNC_FLAG_ZSTD } else { 0 })
-        | (if use_quic_bulk { SYNC_FLAG_QUIC_BULK } else { 0 });
+    let (use_zstd, negotiated_flags, has_bulk) = negotiate_server_flags(client_flags, transport);
+    let stripe_hint = decode_stripe_hint(client_flags);
 
     if dst_exists_hint != 1 {
         // ---- SYNC_MODE_STREAM (Zero upfront scan!) ----
@@ -3068,8 +3624,13 @@ async fn handle_server_download_v2(
 
         let (missing_blocks, skipped_blocks) =
             build_missing_and_skipped_blocks(file_size, block_size, &effective_bitmap)?;
-        let stripe_count =
-            choose_stream_stripe_count(use_quic_bulk, file_size, block_size, missing_blocks.len());
+        let stripe_count = choose_stream_stripe_count(
+            has_bulk,
+            stripe_hint,
+            file_size,
+            block_size,
+            missing_blocks.len(),
+        );
 
         let (transfer_id, stream_token, bulk_rx_opt) = if stripe_count > 0 {
             let (tid, tok) = random_bulk_credentials()?;
@@ -3120,7 +3681,7 @@ async fn handle_server_download_v2(
                     Arc::clone(&src_file),
                     file_size,
                     block_size,
-                    &missing_blocks,
+                    missing_blocks,
                     skipped_blocks,
                     use_zstd,
                 )
@@ -3184,11 +3745,7 @@ async fn handle_server_download_v2(
         Ok(())
     } else {
         // ---- SYNC_MODE_DELTA ----
-        let max_stripes = if use_quic_bulk {
-            BULK_STRIPE_COUNT_LARGE
-        } else {
-            0
-        };
+        let max_stripes = choose_delta_max_stripes(has_bulk, stripe_hint);
         let (transfer_id, stream_token, bulk_rx_opt) = if max_stripes > 0 {
             let (tid, tok) = random_bulk_credentials()?;
             let brx = transport.register_bulk_transfer(tid, tok).await?;
@@ -3240,18 +3797,16 @@ async fn handle_server_download_v2(
 
             let missing_len = need.missing_chunks.len();
             let actual_stripes =
-                choose_delta_stripe_count(use_quic_bulk, max_stripes, missing_len);
+                choose_delta_stripe_count(has_bulk, max_stripes, stripe_hint, missing_len);
 
             let mut bulk_handles = Vec::new();
             let bytes_sent = if actual_stripes > 0 {
                 let mut bulk_rx = bulk_rx_opt
                     .ok_or_else(|| anyhow!("missing bulk_rx for delta bulk download"))?;
                 let magic_hint = read_magic_header(&src_file, manifest.file_size);
-                let mut slices: Vec<Option<Vec<u32>>> =
-                    partition_contiguous(&need.missing_chunks, actual_stripes)
-                        .into_iter()
-                        .map(Some)
-                        .collect();
+                let work_queue = Arc::new(need.missing_chunks);
+                let next_idx = Arc::new(AtomicUsize::new(0));
+                let mut seen = vec![false; usize::from(actual_stripes)];
                 let mut join_set = JoinSet::new();
                 for _ in 0..actual_stripes {
                     let stream = tokio::time::timeout(BULK_STREAM_ACCEPT_TIMEOUT, bulk_rx.recv())
@@ -3259,17 +3814,20 @@ async fn handle_server_download_v2(
                         .map_err(|_| anyhow!("timed out waiting for delta bulk download stripe"))?
                         .ok_or_else(|| anyhow!("bulk acceptor closed during delta download"))?;
                     let s_idx = usize::from(stream.header.stripe_idx);
-                    let slice = slices
-                        .get_mut(s_idx)
-                        .and_then(Option::take)
-                        .ok_or_else(|| {
-                            anyhow!("invalid or duplicate delta bulk stripe_idx {}", stream.header.stripe_idx)
-                        })?;
+                    if s_idx >= usize::from(actual_stripes) || seen[s_idx] {
+                        bail!(
+                            "invalid or duplicate delta bulk stripe_idx {}",
+                            stream.header.stripe_idx
+                        );
+                    }
+                    seen[s_idx] = true;
                     let f = Arc::clone(&src_file);
                     let m = Arc::clone(&manifest);
+                    let q = Arc::clone(&work_queue);
+                    let cursor = Arc::clone(&next_idx);
                     let hint = magic_hint.clone();
                     join_set.spawn(async move {
-                        send_delta_chunks_bulk_stripe(stream, f, m, slice, use_zstd, hint).await
+                        send_delta_chunks_bulk_stripe(stream, f, m, q, cursor, use_zstd, hint).await
                     });
                 }
                 let mut total: u64 = 0;
@@ -3817,6 +4375,225 @@ mod tests {
         };
         assert_eq!(need.len(), manifest.chunks.len());
         mux.unregister_channel(ch_id).await;
+
+        mux.close().await;
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_sync_tcp_bulk_explicit_stream_and_delta_1_and_2_stripes() {
+        let (handle, dir) = start_test_nshd("tcp-bulk-explicit").await;
+        let cfg = AgileConfig::new(
+            handle.quic_addr,
+            handle.h2_addr,
+            "localhost",
+            Some(handle.fingerprint.clone()),
+        );
+        let mux = connect_agile(cfg).await.expect("connect");
+        assert!(mux.has_tcp_bulk());
+
+        // 1. 3 MiB stream upload (2 stripes) & download (1 stripe) over explicit PQ-TCP.
+        let src = dir.join("tcp_stream_src.bin");
+        let remote = dir.join("tcp_stream_remote.bin");
+        let dl = dir.join("tcp_stream_dl.bin");
+        let mut data = prng_bytes(3 * 1024 * 1024 + 517, 0x7788_99AA_BBCC_DDEE);
+        fs::write(&src, &data).unwrap();
+
+        let rep_up = run_file_copy_with_options(
+            Arc::clone(&mux),
+            &src,
+            &remote,
+            true,
+            FileCopyOptions {
+                profile: ChunkProfile::SMALL,
+                bulk_transport: BulkTransportPreference::Tcp,
+                stripes: Some(2),
+            },
+        )
+        .await
+        .expect("PQ-TCP 2-stripe stream upload");
+        assert_eq!(rep_up.telemetry.bulk_transport, "pq-tcp");
+        assert_eq!(rep_up.telemetry.sync_mode, "stream");
+        assert_eq!(rep_up.telemetry.stripes, 2);
+        assert!(rep_up.telemetry.quic.is_none());
+        assert_eq!(fs::read(&remote).unwrap(), data);
+
+        let rep_dl = run_file_copy_with_options(
+            Arc::clone(&mux),
+            &remote,
+            &dl,
+            false,
+            FileCopyOptions {
+                profile: ChunkProfile::SMALL,
+                bulk_transport: BulkTransportPreference::Tcp,
+                stripes: Some(1),
+            },
+        )
+        .await
+        .expect("PQ-TCP 1-stripe stream download");
+        assert_eq!(rep_dl.telemetry.bulk_transport, "pq-tcp");
+        assert_eq!(rep_dl.telemetry.sync_mode, "stream");
+        assert_eq!(rep_dl.telemetry.stripes, 1);
+        assert!(rep_dl.telemetry.quic.is_none());
+        assert_eq!(fs::read(&dl).unwrap(), data);
+
+        // 2. Delta upload (2 stripes) & delta download (1 stripe) over explicit PQ-TCP.
+        // Mutate 256 KiB in the middle so multiple SMALL chunks are missing.
+        for b in &mut data[1024 * 1024..1024 * 1024 + 256 * 1024] {
+            *b ^= 0xA5;
+        }
+        fs::write(&src, &data).unwrap();
+
+        let rep_dup = run_file_copy_with_options(
+            Arc::clone(&mux),
+            &src,
+            &remote,
+            true,
+            FileCopyOptions {
+                profile: ChunkProfile::SMALL,
+                bulk_transport: BulkTransportPreference::Tcp,
+                stripes: Some(2),
+            },
+        )
+        .await
+        .expect("PQ-TCP 2-stripe delta upload");
+        assert_eq!(rep_dup.telemetry.bulk_transport, "pq-tcp");
+        assert_eq!(rep_dup.telemetry.sync_mode, "delta");
+        assert_eq!(rep_dup.telemetry.stripes, 2);
+        assert!(rep_dup.stats.savings_pct > 70.0);
+        assert_eq!(fs::read(&remote).unwrap(), data);
+
+        let rep_ddl = run_file_copy_with_options(
+            Arc::clone(&mux),
+            &remote,
+            &dl,
+            false,
+            FileCopyOptions {
+                profile: ChunkProfile::SMALL,
+                bulk_transport: BulkTransportPreference::Tcp,
+                stripes: Some(1),
+            },
+        )
+        .await
+        .expect("PQ-TCP 1-stripe delta download");
+        assert_eq!(rep_ddl.telemetry.bulk_transport, "pq-tcp");
+        assert_eq!(rep_ddl.telemetry.sync_mode, "delta");
+        assert_eq!(rep_ddl.telemetry.stripes, 1);
+        assert!(rep_ddl.stats.savings_pct > 70.0);
+        assert_eq!(fs::read(&dl).unwrap(), data);
+
+        mux.close().await;
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_sync_quic_bulk_explicit_collects_quic_telemetry() {
+        let (handle, dir) = start_test_nshd("quic-bulk-telemetry").await;
+        let cfg = AgileConfig::new(
+            handle.quic_addr,
+            handle.h2_addr,
+            "localhost",
+            Some(handle.fingerprint.clone()),
+        );
+        let mux = connect_agile(cfg).await.expect("connect");
+        assert!(mux.has_quic_bulk());
+
+        let src = dir.join("quic_src.bin");
+        let remote = dir.join("quic_remote.bin");
+        let dl = dir.join("quic_dl.bin");
+        let data = prng_bytes(4 * 1024 * 1024 + 333, 0x3344_5566_7788_99AA);
+        fs::write(&src, &data).unwrap();
+
+        let opts = FileCopyOptions {
+            profile: ChunkProfile::DEFAULT,
+            bulk_transport: BulkTransportPreference::Quic,
+            stripes: Some(2),
+        };
+
+        let rep_up = run_file_copy_with_options(Arc::clone(&mux), &src, &remote, true, opts)
+            .await
+            .expect("QUIC 2-stripe upload");
+        assert_eq!(rep_up.telemetry.bulk_transport, "quic");
+        assert_eq!(rep_up.telemetry.stripes, 2);
+        let q_up = rep_up
+            .telemetry
+            .quic
+            .as_ref()
+            .expect("QUIC telemetry must be present on QUIC upload");
+        assert!(q_up.quic_connections >= 2);
+        assert!(q_up.udp_tx_ios > 0);
+        assert!(q_up.sent_packets > 0);
+        assert_eq!(fs::read(&remote).unwrap(), data);
+
+        let rep_dl = run_file_copy_with_options(Arc::clone(&mux), &remote, &dl, false, opts)
+            .await
+            .expect("QUIC 2-stripe download");
+        assert_eq!(rep_dl.telemetry.bulk_transport, "quic");
+        assert_eq!(rep_dl.telemetry.stripes, 2);
+        let q_dl = rep_dl
+            .telemetry
+            .quic
+            .as_ref()
+            .expect("QUIC telemetry must be present on QUIC download");
+        assert!(q_dl.quic_connections >= 2);
+        assert!(q_dl.udp_tx_ios > 0);
+        assert!(q_dl.sent_packets > 0);
+        assert_eq!(fs::read(&dl).unwrap(), data);
+
+        mux.close().await;
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_sync_auto_falls_back_to_quic_when_tcp_4434_unreachable() {
+        let (handle, dir) = start_test_nshd("auto-tcp-fallback").await;
+
+        // Allocate and immediately drop a local TCP listener so its port returns ECONNREFUSED
+        // (simulating a firewall blocking TCP 4434 while QUIC 4433 is open).
+        let dead_tcp_addr = {
+            let tmp = std::net::TcpListener::bind(localhost_ephemeral()).unwrap();
+            tmp.local_addr().unwrap()
+        };
+
+        let cfg = AgileConfig::new(
+            handle.quic_addr,
+            dead_tcp_addr,
+            "localhost",
+            Some(handle.fingerprint.clone()),
+        );
+        let mux = connect_agile(cfg).await.expect("connect over QUIC");
+        assert!(mux.has_quic_bulk());
+
+        let src = dir.join("fallback_src.bin");
+        let remote = dir.join("fallback_remote.bin");
+        let dl = dir.join("fallback_dl.bin");
+        let data = prng_bytes(3 * 1024 * 1024 + 999, 0xCAFE_0001_0002_0003);
+        fs::write(&src, &data).unwrap();
+
+        let opts = FileCopyOptions {
+            profile: ChunkProfile::DEFAULT,
+            bulk_transport: BulkTransportPreference::Auto,
+            stripes: Some(2),
+        };
+
+        let rep_up = run_file_copy_with_options(Arc::clone(&mux), &src, &remote, true, opts)
+            .await
+            .expect("Auto upload must fall back cleanly from refused TCP to QUIC");
+        assert_eq!(rep_up.telemetry.bulk_transport, "quic");
+        assert_eq!(rep_up.telemetry.stripes, 2);
+        assert!(rep_up.telemetry.quic.is_some());
+        assert_eq!(fs::read(&remote).unwrap(), data);
+
+        let rep_dl = run_file_copy_with_options(Arc::clone(&mux), &remote, &dl, false, opts)
+            .await
+            .expect("Auto download must fall back cleanly from refused TCP to QUIC");
+        assert_eq!(rep_dl.telemetry.bulk_transport, "quic");
+        assert_eq!(rep_dl.telemetry.stripes, 2);
+        assert!(rep_dl.telemetry.quic.is_some());
+        assert_eq!(fs::read(&dl).unwrap(), data);
 
         mux.close().await;
         handle.shutdown();

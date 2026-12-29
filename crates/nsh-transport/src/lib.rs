@@ -7,6 +7,7 @@
 //! - Userspace hostile network impairment proxies (UDP & TCP) for real-socket benchmarks & testing
 
 pub mod agile;
+pub mod bulk;
 pub mod carrier;
 pub mod error;
 pub mod h2_capsule;
@@ -17,21 +18,26 @@ pub mod stdio;
 pub use agile::{
     AgileConfig, AgileServer, AgileServerSession, AgileSessionClient, AgileStats, SessionAuthHook,
 };
+pub use bulk::{
+    AcceptedBulkStream, BULK_STREAM_HEADER_LEN, BULK_STREAM_PRIORITY, BULK_TCP_ALPN,
+    BULK_TCP_READ_BUF_BYTES, BULK_TLS_SEND_BUF_LIMIT, BulkDataStream, BulkStreamHeader,
+    BulkTcpReader, BulkTransferHub, BulkTransportKind, QuicConnStatsAgg, STREAM_TAG_BULK,
+    configure_tcp_bulk_streaming,
+};
 pub use carrier::{
     CarrierConnection, CarrierKind, CarrierMetrics, SecretBytes32, default_frame_tier,
 };
 pub use error::{Result, TransportError};
 pub use h2_capsule::{
     DEFAULT_TCP_NOTSENT_LOWAT, H2_ALPN, H2CapsuleCarrier, H2CapsuleClient, H2CapsuleServer,
-    NSH_CAPSULE_PROTOCOL, configure_tcp_low_latency,
+    IncomingTcp, NSH_CAPSULE_PROTOCOL, configure_tcp_low_latency,
 };
 pub use impairment::{
     ImpairmentConfig, ImpairmentStats, TcpImpairmentProxy, UdpImpairmentProxy,
 };
 pub use quic::{
-    AcceptedBulkStream, BULK_STREAM_HEADER_LEN, BULK_STREAM_PRIORITY, BulkStreamHeader,
-    BulkTransferHub, DEFAULT_CUBIC_INITIAL_WINDOW, IncomingQuic, QUIC_ALPN, QuicCarrier,
-    QuicClient, QuicServer, QuicTransportOptions, STREAM_TAG_BULK, build_quic_transport_config,
+    DEFAULT_CUBIC_INITIAL_WINDOW, IncomingQuic, QUIC_ALPN, QuicCarrier, QuicClient, QuicServer,
+    QuicTransportOptions, build_quic_transport_config,
 };
 pub use stdio::StdioCarrier;
 
@@ -967,7 +973,7 @@ mod tests {
             bulk_send.finish().unwrap();
         });
 
-        let mut srv_recv = accepted.recv;
+        let (_srv_send, mut srv_recv) = accepted.into_quic_parts().unwrap();
         let mut total_rx = 0usize;
         while let Some(c) = srv_recv.read_chunk(256 * 1024, true).await.unwrap() {
             total_rx += c.bytes.len();
@@ -1052,10 +1058,14 @@ mod tests {
         )
         .await
         .expect("connect dedicated bulk stream with bad token");
-        let _ = bad_stream.send.finish();
-        let bad_read = tokio::time::timeout(Duration::from_secs(2), bad_stream.recv.read_to_end(64))
-            .await
-            .expect("unauthorized dedicated bulk connection must fail promptly");
+        let _ = bad_stream.finish_with_sentinel(&[]).await;
+        let mut probe_buf = [0u8; 8];
+        let bad_read = tokio::time::timeout(
+            Duration::from_secs(2),
+            bad_stream.read_exact(&mut probe_buf),
+        )
+        .await
+        .expect("unauthorized dedicated bulk connection must fail promptly");
         assert!(
             bad_read.is_err(),
             "unauthorized dedicated bulk connection must be reset/closed with 401"
@@ -1082,22 +1092,28 @@ mod tests {
         );
         let mut s0 = s0_res.expect("open stripe 0 on primary carrier");
         let mut s1 = s1_res.expect("open stripe 1 on dedicated QUIC connection");
+        assert_eq!(s0.transport_kind(), BulkTransportKind::Quic);
+        assert_eq!(s1.transport_kind(), BulkTransportKind::Quic);
         assert!(
             s0.dedicated_connection().is_none(),
             "stripe 0 must reuse the warm primary QUIC carrier"
         );
         assert!(
+            s0.quic_connection_stats().is_none(),
+            "stripe 0 must not double-count primary QUIC stats"
+        );
+        assert!(
             s1.dedicated_connection().is_some(),
             "stripe 1 must open a dedicated parallel QUIC connection"
         );
+        assert!(s1.quic_connection_stats().is_some());
 
-        s0.send.write_all(b"payload-stripe-0-primary").await.unwrap();
-        s0.send.finish().unwrap();
-        s1.send
-            .write_all(b"payload-stripe-1-dedicated-conn")
-            .await
-            .unwrap();
-        s1.send.finish().unwrap();
+        let msg0 = b"payload-stripe-0-primary";
+        let msg1 = b"payload-stripe-1-dedicated-conn";
+        s0.write_all(msg0).await.unwrap();
+        s0.finish_with_sentinel(&[]).await.unwrap();
+        s1.write_all(msg1).await.unwrap();
+        s1.finish_with_sentinel(&[]).await.unwrap();
 
         let mut received = std::collections::HashMap::new();
         for _ in 0..2 {
@@ -1105,17 +1121,35 @@ mod tests {
                 .await
                 .expect("accept parallel bulk stripe timeout")
                 .expect("accepted bulk stripe");
-            let data = acc.recv.read_to_end(1024).await.unwrap();
+            let expected_len = if acc.header.stripe_idx == 0 {
+                msg0.len()
+            } else {
+                msg1.len()
+            };
+            let mut data = vec![0u8; expected_len];
+            acc.read_exact(&mut data).await.unwrap();
             received.insert(acc.header.stripe_idx, (data, acc.dedicated_connection().is_some()));
         }
         assert_eq!(
             received.get(&0),
-            Some(&(b"payload-stripe-0-primary".to_vec(), false))
+            Some(&(msg0.to_vec(), false))
         );
         assert_eq!(
             received.get(&1),
-            Some(&(b"payload-stripe-1-dedicated-conn".to_vec(), true))
+            Some(&(msg1.to_vec(), true))
         );
+
+        // Verify QuicConnStatsAgg aggregates primary delta + dedicated stats cleanly.
+        let primary_after = client.active_quic_stats().await;
+        let dedicated_stats: Vec<_> = s1.quic_connection_stats().into_iter().collect();
+        let agg = QuicConnStatsAgg::from_primary_delta_and_dedicated(
+            None,
+            primary_after,
+            &dedicated_stats,
+        );
+        assert_eq!(agg.quic_connections, 2);
+        assert!(agg.udp_tx_datagrams > 0);
+        assert!(agg.current_mtu >= 1200);
 
         // Keep client bulk handles alive until server has received everything, then drop.
         drop(s0);
@@ -1136,6 +1170,253 @@ mod tests {
         srv_sess.unregister_bulk_transfer(transfer_id).await;
         client.close().await;
         srv_sess.close().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pq_tcp_bulk_alpn_multiplexing_auth_and_h2_coexistence() {
+        let identity = HostIdentity::generate(&["localhost"]).expect("host identity");
+        let server = AgileServer::bind(localhost_ephemeral(), localhost_ephemeral(), &identity)
+            .await
+            .expect("bind agile server");
+
+        let cfg = AgileConfig::new(
+            server.quic_addr(),
+            server.h2_addr(),
+            "localhost",
+            Some(identity.fingerprint().to_owned()),
+        );
+        let client = AgileSessionClient::connect(cfg)
+            .await
+            .expect("connect primary agile session");
+        assert!(client.has_tcp_bulk());
+        let srv_sess = server.accept_session().await.expect("accept primary session");
+        assert!(srv_sess.has_tcp_bulk());
+
+        let transfer_id = 0x55AA_1234_9876_CAFEu64;
+        let token = [0xC3u8; 16];
+        let mut bulk_rx = srv_sess
+            .register_bulk_transfer(transfer_id, token)
+            .await
+            .expect("register bulk transfer");
+
+        // 1. Valid `(transfer_id, stream_token)` over ALPN `nsh-bulk/1` on the shared H2 TCP port
+        //    transfers data end-to-end with mandatory `X25519MLKEM768` PQ TLS 1.3.
+        let good_hdr = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 0,
+            flags: 0x0002,
+            stream_token: token,
+        };
+        let mut tcp_client_stream = client
+            .open_bulk_stream_with_transport(&good_hdr, BulkTransportKind::PqTcp)
+            .await
+            .expect("open PQ-TCP bulk stream");
+        assert_eq!(tcp_client_stream.transport_kind(), BulkTransportKind::PqTcp);
+        assert!(tcp_client_stream.dedicated_connection().is_none());
+        assert!(tcp_client_stream.quic_connection_stats().is_none());
+
+        let mut tcp_server_stream = tokio::time::timeout(Duration::from_secs(3), bulk_rx.recv())
+            .await
+            .expect("accept PQ-TCP bulk stream timeout")
+            .expect("accepted PQ-TCP bulk stream");
+        assert_eq!(tcp_server_stream.header, good_hdr);
+        assert_eq!(tcp_server_stream.transport_kind(), BulkTransportKind::PqTcp);
+
+        let payload = vec![0xABu8; 512 * 1024];
+        let sentinel = [0xFFu8; 4];
+        let expected_payload = payload.clone();
+        let send_task = tokio::spawn(async move {
+            for chunk in payload.chunks(64 * 1024) {
+                tcp_client_stream
+                    .write_chunk(Bytes::copy_from_slice(chunk))
+                    .await
+                    .unwrap();
+            }
+            tcp_client_stream.finish_with_sentinel(&sentinel).await.unwrap();
+        });
+
+        let mut received_payload = vec![0u8; expected_payload.len()];
+        tcp_server_stream
+            .read_exact(&mut received_payload)
+            .await
+            .unwrap();
+        let mut rx_sentinel = [0u8; 4];
+        tcp_server_stream
+            .read_exact(&mut rx_sentinel)
+            .await
+            .unwrap();
+        send_task.await.unwrap();
+        assert_eq!(received_payload, expected_payload);
+        assert_eq!(rx_sentinel, sentinel);
+
+        // 2. Wrong token over `nsh-bulk/1` is rejected immediately without affecting the server.
+        let bad_hdr = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 1,
+            flags: 0,
+            stream_token: [0x00u8; 16],
+        };
+        let mut bad_tcp_stream = client
+            .open_tcp_bulk_stream(&bad_hdr)
+            .await
+            .expect("connect PQ-TCP bulk stream with bad token");
+        let mut probe = [0u8; 1];
+        let bad_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            bad_tcp_stream.read_exact(&mut probe),
+        )
+        .await
+        .expect("server must close unauthorized PQ-TCP bulk stream promptly");
+        assert!(
+            bad_res.is_err(),
+            "unauthorized PQ-TCP bulk stream must be closed immediately"
+        );
+        assert!(
+            bulk_rx.try_recv().is_err(),
+            "unauthorized stream must never be dispatched to hub receiver"
+        );
+
+        // 3. Normal H2 Extended CONNECT sessions on the exact same TCP port continue working
+        //    seamlessly alongside `nsh-bulk/1`!
+        let h2_client = H2CapsuleClient::connect(
+            server.h2_addr(),
+            "localhost",
+            Some(identity.fingerprint()),
+        )
+        .await
+        .expect("H2 Extended CONNECT must coexist on the same TCP port");
+        let h2_metrics = h2_client.metrics();
+        assert_eq!(h2_metrics.kind, CarrierKind::H2Tcp);
+        assert_eq!(h2_metrics.kx_group, "X25519MLKEM768");
+        assert_eq!(h2_metrics.alpn, "h2");
+
+        h2_client
+            .send_frame(Frame::DoctorPing {
+                nonce: 2026,
+                timestamp_us: 42,
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), h2_client.recv_frame())
+            .await
+            .expect("H2 DoctorPong timeout")
+            .unwrap()
+        {
+            Frame::DoctorPong { nonce: 2026, .. } => {}
+            other => panic!("expected DoctorPong(2026) over H2, got {other:?}"),
+        }
+        h2_client.close();
+
+        // Also verify L55Fallback returns InvalidState cleanly.
+        assert!(matches!(
+            client
+                .open_bulk_stream_with_transport(&good_hdr, BulkTransportKind::L55Fallback)
+                .await,
+            Err(TransportError::InvalidState(_))
+        ));
+
+        srv_sess.unregister_bulk_transfer(transfer_id).await;
+        client.close().await;
+        srv_sess.close().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tcp_impairment_proxy_pipelined_20mbps_80ms_rtt_emulation() {
+        let identity = HostIdentity::generate(&["localhost"]).expect("host identity");
+        let server = AgileServer::bind(localhost_ephemeral(), localhost_ephemeral(), &identity)
+            .await
+            .expect("bind agile server");
+
+        // 80 ms RTT (40 ms each way) + 20 MB/s (160 Mbps) bottleneck!
+        let tcp_cfg = Arc::new(RwLock::new(ImpairmentConfig {
+            one_way_delay_ms: 40,
+            bandwidth_bps: Some(160_000_000),
+            ..Default::default()
+        }));
+        let tcp_proxy = TcpImpairmentProxy::start(server.h2_addr(), Arc::clone(&tcp_cfg))
+            .await
+            .expect("start tcp proxy");
+
+        // Connect AgileSessionClient with blackholed UDP so it runs over H2/TCP + PQ-TCP bulk
+        // through the 20 MB/s + 80 ms RTT TCP proxy!
+        let udp_cfg = Arc::new(RwLock::new(ImpairmentConfig {
+            blackhole: true,
+            ..Default::default()
+        }));
+        let udp_proxy = UdpImpairmentProxy::start(server.quic_addr(), Arc::clone(&udp_cfg))
+            .await
+            .expect("start blackholed udp proxy");
+
+        let mut cfg = AgileConfig::new(
+            udp_proxy.local_addr(),
+            tcp_proxy.local_addr(),
+            "localhost",
+            Some(identity.fingerprint().to_owned()),
+        );
+        cfg.hev3_delay_ms = 50;
+        let client = AgileSessionClient::connect(cfg)
+            .await
+            .expect("connect over H2/TCP via 80 ms RTT proxy");
+        assert_eq!(client.active_carrier_kind().await, CarrierKind::H2Tcp);
+        let srv_sess = server.accept_session().await.expect("accept session");
+
+        // Register bulk transfer even while active carrier is H2Tcp!
+        let transfer_id = 0x7777_8888_9999_0001u64;
+        let token = [0x5Cu8; 16];
+        let mut bulk_rx = srv_sess
+            .register_bulk_transfer(transfer_id, token)
+            .await
+            .expect("register_bulk_transfer must work on H2Tcp sessions too");
+
+        let hdr = BulkStreamHeader {
+            transfer_id,
+            stripe_idx: 0,
+            flags: 0,
+            stream_token: token,
+        };
+        let mut tx_stream = client
+            .open_tcp_bulk_stream(&hdr)
+            .await
+            .expect("open PQ-TCP bulk stream through 80 ms RTT + 20 MB/s proxy");
+        let mut rx_stream = tokio::time::timeout(Duration::from_secs(3), bulk_rx.recv())
+            .await
+            .expect("accept bulk stream")
+            .unwrap();
+
+        // Send 2 MiB: old stop-and-wait proxy would have taken > 5 seconds (capped at 400 KiB/s);
+        // true pipelined proxy delivers 2 MiB in ~200-400 ms (well under 1.5 s) while respecting
+        // the 20 MB/s + 80 ms RTT floor!
+        let total_bytes = 2 * 1024 * 1024usize;
+        let chunk = Bytes::from(vec![0x33u8; 64 * 1024]);
+        let start = Instant::now();
+        let send_task = tokio::spawn(async move {
+            for _ in 0..(total_bytes / (64 * 1024)) {
+                tx_stream.write_chunk(chunk.clone()).await.unwrap();
+            }
+            tx_stream.finish_with_sentinel(&[]).await.unwrap();
+        });
+
+        let mut received = vec![0u8; total_bytes];
+        rx_stream.read_exact(&mut received).await.unwrap();
+        send_task.await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(90),
+            "20 MB/s + 40 ms one-way delay must take >= ~140 ms (took {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "pipelined TCP proxy must sustain multi-MB/s over 80 ms RTT (took {elapsed:?})"
+        );
+
+        srv_sess.unregister_bulk_transfer(transfer_id).await;
+        client.close().await;
+        srv_sess.close().await;
+        tcp_proxy.shutdown();
+        udp_proxy.shutdown();
         server.shutdown();
     }
 }

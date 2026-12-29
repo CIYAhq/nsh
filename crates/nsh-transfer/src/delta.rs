@@ -31,6 +31,37 @@ pub const SYNC_FLAG_ZSTD: u32 = 1 << 0;
 /// Capability flag: peer supports raw QUIC bulk stripe streams.
 pub const SYNC_FLAG_QUIC_BULK: u32 = 1 << 1;
 
+/// Capability flag: peer supports dedicated raw PQ-TLS-1.3 TCP bulk streams (`ALPN = nsh-bulk/1`).
+pub const SYNC_FLAG_TCP_BULK: u32 = 1 << 2;
+
+/// Bit shift for the 4-bit stripe count hint packed into `HelloV2.flags` (bits `8..=11`).
+pub const SYNC_FLAG_STRIPE_HINT_SHIFT: u32 = 8;
+
+/// Bitmask for the 4-bit stripe count hint in `HelloV2.flags` (bits `8..=11`).
+pub const SYNC_FLAG_STRIPE_HINT_MASK: u32 = 0x0F << SYNC_FLAG_STRIPE_HINT_SHIFT;
+
+/// Encodes an optional stripe count hint (`1..=15`) into `HelloV2.flags` bits `8..=11`.
+///
+/// `None` or `Some(0)` encodes `0` (defer to server default). Values above `15` clamp to `15`.
+#[inline]
+pub fn encode_stripe_hint(stripes: Option<u16>) -> u32 {
+    match stripes {
+        Some(n) if n > 0 => {
+            ((u32::from(n.min(0x0F))) << SYNC_FLAG_STRIPE_HINT_SHIFT) & SYNC_FLAG_STRIPE_HINT_MASK
+        }
+        _ => 0,
+    }
+}
+
+/// Decodes an optional stripe count hint from `HelloV2.flags` bits `8..=11`.
+///
+/// Returns `None` if no explicit hint was encoded (`0`).
+#[inline]
+pub fn decode_stripe_hint(flags: u32) -> Option<u16> {
+    let raw = ((flags & SYNC_FLAG_STRIPE_HINT_MASK) >> SYNC_FLAG_STRIPE_HINT_SHIFT) as u16;
+    if raw == 0 { None } else { Some(raw) }
+}
+
 /// Transfer mode: fixed-block zero-bloat streaming transfer.
 pub const SYNC_MODE_STREAM: u8 = 0;
 
@@ -1654,5 +1685,24 @@ mod tests {
             FileSyncMessage::decode(&bad_raw_len),
             Err(DeltaError::WireDecode(_))
         ));
+    }
+
+    #[test]
+    fn stripe_hint_flag_encoding_roundtrips_and_preserves_capability_bits() {
+        let base_flags = SYNC_FLAG_ZSTD | SYNC_FLAG_QUIC_BULK | SYNC_FLAG_TCP_BULK;
+        assert_eq!(encode_stripe_hint(None), 0);
+        assert_eq!(encode_stripe_hint(Some(0)), 0);
+        assert_eq!(decode_stripe_hint(base_flags), None);
+
+        for stripes in 1u16..=15 {
+            let combined = base_flags | encode_stripe_hint(Some(stripes));
+            assert_eq!(combined & base_flags, base_flags);
+            assert_eq!(decode_stripe_hint(combined), Some(stripes));
+        }
+
+        // Values above 15 saturate cleanly to 15 without clobbering adjacent bits.
+        let clamped = base_flags | encode_stripe_hint(Some(64));
+        assert_eq!(clamped & base_flags, base_flags);
+        assert_eq!(decode_stripe_hint(clamped), Some(15));
     }
 }
