@@ -663,6 +663,25 @@ fn resolve_source_checkout(explicit: Option<&Path>) -> Result<PathBuf> {
 /// Default GitHub Releases base URL used when no local source checkout or custom URL is set.
 pub const DEFAULT_RELEASE_URL: &str = "https://github.com/CIYAhq/nsh/releases/latest/download";
 
+/// Prebuilt release platform suffixes published in `BLAKE3SUMS` and GitHub Releases.
+pub const SUPPORTED_RELEASE_PLATFORMS: &[&str] = &[
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-aarch64",
+    "macos-x86_64",
+];
+
+/// Compute the normalized release artifact platform suffix (e.g. `"linux-x86_64"`,
+/// `"linux-aarch64"`, `"macos-aarch64"`, `"macos-x86_64"`) from raw OS and arch names.
+pub fn platform_artifact_suffix(raw_os: &str, raw_arch: &str) -> Result<String> {
+    let os = normalize_os(raw_os);
+    let arch = normalize_arch(raw_arch);
+    if !is_safe_platform_token(&os) || !is_safe_platform_token(&arch) {
+        bail!("invalid target platform '{raw_os}/{raw_arch}'");
+    }
+    Ok(format!("{os}-{arch}"))
+}
+
 /// Perform a local self-update of `nsh` and `nshd`.
 pub async fn update_local(opts: &LocalUpdateOpts) -> Result<LocalUpdateReport> {
     let install_dir = resolve_local_install_dir(opts.prefix.as_deref());
@@ -703,8 +722,9 @@ async fn update_local_from_url(
     let trimmed = base_url.trim_end_matches('/');
     let os = normalize_os(std::env::consts::OS);
     let arch = normalize_arch(std::env::consts::ARCH);
-    let nsh_artifact = format!("nsh-{os}-{arch}");
-    let nshd_artifact = format!("nshd-{os}-{arch}");
+    let suffix = platform_artifact_suffix(&os, &arch)?;
+    let nsh_artifact = format!("nsh-{suffix}");
+    let nshd_artifact = format!("nshd-{suffix}");
     let source_description = format!("release URL {trimmed} ({os}/{arch})");
 
     if dry_run {
@@ -1065,8 +1085,9 @@ pub async fn resolve_binaries_for_platform_with_options(
     let sums_str = String::from_utf8(sums_bytes).context("BLAKE3SUMS is not valid UTF-8")?;
     let sums = parse_blake3sums(&sums_str);
 
-    let nshd_artifact = format!("nshd-{os}-{arch}");
-    let nsh_artifact = format!("nsh-{os}-{arch}");
+    let suffix = platform_artifact_suffix(&os, &arch)?;
+    let nshd_artifact = format!("nshd-{suffix}");
+    let nsh_artifact = format!("nsh-{suffix}");
 
     let expected_nshd_b3 = sums.get(&nshd_artifact).ok_or_else(|| {
         anyhow!(
@@ -2389,6 +2410,76 @@ staging.example.com nsh-fp:55555555555555555555555555555555
                 "concurrent fleet tasks for same platform must share one resolved Arc"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn macos_x86_64_intel_platform_probe_and_release_resolution() {
+        assert!(SUPPORTED_RELEASE_PLATFORMS.contains(&"macos-x86_64"));
+        assert_eq!(
+            platform_artifact_suffix("Darwin", "x86_64").unwrap(),
+            "macos-x86_64"
+        );
+        assert_eq!(
+            platform_artifact_suffix("macos", "amd64").unwrap(),
+            "macos-x86_64"
+        );
+
+        let dir = temp_dir("macos-intel");
+        let release_dir = dir.join("release");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&release_dir).unwrap();
+
+        let nshd_payload = b"\xcf\xfa\xed\xfefake-macos-x86_64-nshd";
+        let nsh_payload = b"\xcf\xfa\xed\xfefake-macos-x86_64-nsh";
+        let nshd_b3 = blake3_hex(nshd_payload);
+        let nsh_b3 = blake3_hex(nsh_payload);
+        let nshd_s256 = sha256_hex(nshd_payload);
+        let nsh_s256 = sha256_hex(nsh_payload);
+
+        fs::write(release_dir.join("nshd-macos-x86_64"), nshd_payload).unwrap();
+        fs::write(release_dir.join("nsh-macos-x86_64"), nsh_payload).unwrap();
+        fs::write(
+            release_dir.join("BLAKE3SUMS"),
+            format!("{nshd_b3}  nshd-macos-x86_64\n{nsh_b3}  nsh-macos-x86_64\n"),
+        )
+        .unwrap();
+
+        let probe_stdout = format!(
+            "OS=Darwin\nARCH=x86_64\nNSHD_SHA256={nshd_s256}\nNSH_SHA256={nsh_s256}\n"
+        );
+        let probe = parse_remote_hash_probe(&probe_stdout).unwrap();
+        assert_eq!(probe.os, "macos");
+        assert_eq!(probe.arch, "x86_64");
+
+        let file_url = format!("file://{}", release_dir.display());
+        let resolved = resolve_binaries_for_platform_with_options(
+            &probe.os,
+            &probe.arch,
+            None,
+            None,
+            Some(&file_url),
+            &cache_dir,
+        )
+        .await
+        .expect("macos-x86_64 release resolution must succeed");
+        assert_eq!(resolved.os, "macos");
+        assert_eq!(resolved.arch, "x86_64");
+        assert_eq!(resolved.nshd_bytes, nshd_payload);
+        assert_eq!(resolved.nsh_bytes.as_deref(), Some(nsh_payload.as_slice()));
+
+        assert_eq!(
+            evaluate_remote_check(
+                &probe,
+                &resolved.os,
+                &resolved.arch,
+                &resolved.nshd_sha256,
+                resolved.nsh_sha256.as_deref(),
+            )
+            .unwrap(),
+            RemoteCheckDecision::AlreadyUpToDate
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

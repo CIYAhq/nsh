@@ -5,8 +5,8 @@
 set -euo pipefail
 
 NSH_RELEASE_BASE_URL="${NSH_RELEASE_BASE_URL:-https://github.com/CIYAhq/nsh/releases/latest/download}"
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd)"
 else
     SCRIPT_DIR=""
 fi
@@ -126,26 +126,27 @@ systemd_user_reachable() {
 }
 
 detect_platform() {
-    local raw_os raw_arch os arch
+    local raw_os raw_arch
     raw_os="$(uname -s)"
     raw_arch="$(uname -m)"
-    case "$raw_os" in
-        Linux)  os="linux" ;;
-        Darwin) os="macos" ;;
+    case "${raw_os}:${raw_arch}" in
+        Linux:x86_64|Linux:amd64)
+            printf '%s' "linux-x86_64"
+            ;;
+        Linux:aarch64|Linux:arm64)
+            printf '%s' "linux-aarch64"
+            ;;
+        Darwin:arm64|Darwin:aarch64)
+            printf '%s' "macos-aarch64"
+            ;;
+        Darwin:x86_64|Darwin:amd64)
+            printf '%s' "macos-x86_64"
+            ;;
         *)
-            err "Unsupported OS for prebuilt download: ${raw_os} (build from source with cargo)."
+            err "Unsupported platform for prebuilt download: ${raw_os} ${raw_arch} (supported: linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64; build from source with cargo)."
             exit 1
             ;;
     esac
-    case "$raw_arch" in
-        x86_64|amd64)   arch="x86_64" ;;
-        aarch64|arm64)  arch="aarch64" ;;
-        *)
-            err "Unsupported architecture for prebuilt download: ${raw_arch} (build from source with cargo)."
-            exit 1
-            ;;
-    esac
-    printf '%s-%s' "$os" "$arch"
 }
 
 verify_sha256() {
@@ -449,7 +450,7 @@ do_uninstall() {
 }
 
 main() {
-    parse_args "$@"
+    parse_args ${1+"$@"}
 
     if [ "$UNINSTALL" -eq 1 ]; then
         do_uninstall
@@ -498,4 +499,4 @@ main() {
     ok "Done! Run 'nsh --help' to get started."
 }
 
-main "$@"
+main ${1+"$@"}

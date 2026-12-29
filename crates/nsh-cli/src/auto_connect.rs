@@ -24,10 +24,15 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 use tracing::debug;
 
-use crate::auth::{encode_term_with_token, generate_ephemeral_token_hex};
+use crate::auth::{
+    encode_term_with_auth_and_user, generate_ephemeral_token_hex,
+};
 use crate::client::{
     DEFAULT_H2_PORT, DEFAULT_QUIC_PORT, TargetOverrides, TargetSpec,
     connect_agile_with_spec_auth, connect_target, resolve_host_ip,
+};
+use crate::proxy_jump::{
+    JumpTunnelGuard, connect_via_proxy_command, connect_via_proxy_jump, parse_jump_spec,
 };
 use crate::rpc_wire::ClientSessionMux;
 
@@ -41,6 +46,32 @@ const EPHEMERAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum AutoConnectOutcome {
     /// Connected to a live post-quantum NSH session.
     Connected(Arc<ClientSessionMux>),
+    /// Could not establish an NSH session; caller may transparently fall back to `/usr/bin/ssh`.
+    FallbackLegacySsh(String),
+}
+
+/// Live post-quantum NSH session paired with an optional [`JumpTunnelGuard`] when routed
+/// through `ProxyJump` (`-J`) or `ProxyCommand`.
+pub struct SmartConnection {
+    pub mux: Arc<ClientSessionMux>,
+    pub jump_guard: Option<JumpTunnelGuard>,
+}
+
+impl SmartConnection {
+    /// Gracefully close the target session and shut down any intermediate jump tunnel.
+    pub async fn close(self) {
+        self.mux.close().await;
+        if let Some(guard) = self.jump_guard {
+            guard.shutdown().await;
+        }
+    }
+}
+
+/// Result of [`connect_smart_with_guard`].
+pub enum SmartConnectOutcome {
+    /// Connected to a live post-quantum NSH session (directly, via auto-bootstrap,
+    /// or end-to-end PQ TLS through `ProxyJump` / `ProxyCommand`).
+    Connected(Box<SmartConnection>),
     /// Could not establish an NSH session; caller may transparently fall back to `/usr/bin/ssh`.
     FallbackLegacySsh(String),
 }
@@ -504,15 +535,27 @@ pub fn build_ssh_base_args(spec: &TargetSpec) -> Vec<String> {
         args.push("-i".into());
         args.push(id.to_string_lossy().into_owned());
     }
-    if let Some(ref cfg) = spec.ssh_config {
-        if let Some(ref jump) = cfg.proxy_jump {
-            args.push("-J".into());
-            args.push(jump.clone());
-        }
-        if let Some(ref proxy_cmd) = cfg.proxy_command {
-            args.push("-o".into());
-            args.push(format!("ProxyCommand={proxy_cmd}"));
-        }
+    let effective_jump = spec
+        .proxy_jump
+        .as_deref()
+        .or_else(|| spec.ssh_config.as_ref().and_then(|c| c.proxy_jump.as_deref()));
+    if let Some(jump) = effective_jump
+        && !jump.trim().is_empty()
+        && !jump.eq_ignore_ascii_case("none")
+    {
+        args.push("-J".into());
+        args.push(jump.to_owned());
+    }
+    let effective_proxy_cmd = spec
+        .proxy_command
+        .as_deref()
+        .or_else(|| spec.ssh_config.as_ref().and_then(|c| c.proxy_command.as_deref()));
+    if let Some(proxy_cmd) = effective_proxy_cmd
+        && !proxy_cmd.trim().is_empty()
+        && !proxy_cmd.eq_ignore_ascii_case("none")
+    {
+        args.push("-o".into());
+        args.push(format!("ProxyCommand={proxy_cmd}"));
     }
     args
 }
@@ -861,7 +904,11 @@ pub async fn bootstrap_ephemeral_session(spec: &TargetSpec) -> Result<AutoConnec
         .ok()
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "xterm-256color".to_owned());
-    cfg.term = encode_term_with_token(&base_term, &token);
+    cfg.term = encode_term_with_auth_and_user(
+        &base_term,
+        spec.user.as_deref(),
+        &format!("token={token}"),
+    );
 
     match tokio::time::timeout(
         EPHEMERAL_CONNECT_TIMEOUT + Duration::from_millis(500),
@@ -935,6 +982,106 @@ pub async fn connect_smart(
             } else {
                 bail!("could not establish NSH session to {}: {reason}", spec.host);
             }
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
+/// Connect intelligently to `spec` with full support for native end-to-end PQ TLS
+/// `ProxyJump` (`-J` / `~/.ssh/config` `ProxyJump`) and `ProxyCommand`, returning a
+/// [`SmartConnection`] owning any intermediate [`JumpTunnelGuard`].
+///
+/// Routing priority:
+/// 1. `ProxyJump` (from CLI `-J` or `~/.ssh/config`, ignoring `"none"`).
+/// 2. `ProxyCommand` (from `~/.ssh/config`, ignoring `"none"`).
+/// 3. Fast direct permanent `nshd` probe (`SSH_AUTH_SOCK` / key auth) + Day-0 SSH auto-bootstrap.
+pub async fn connect_smart_with_guard(
+    spec: &TargetSpec,
+    allow_ssh_fallback: bool,
+) -> Result<SmartConnectOutcome> {
+    let effective_jump = spec
+        .proxy_jump
+        .as_deref()
+        .or_else(|| spec.ssh_config.as_ref().and_then(|c| c.proxy_jump.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+
+    if let Some(jump_spec) = effective_jump {
+        let hops = parse_jump_spec(jump_spec)
+            .with_context(|| format!("parse ProxyJump specification '{jump_spec}'"))?;
+        if !hops.is_empty() {
+            let mut final_spec = spec.clone();
+            if final_spec.pinned_fp.is_none() && !is_loopback_host(&final_spec.host) {
+                final_spec.pinned_fp = load_known_host_fp(&final_spec.host);
+            }
+            match connect_via_proxy_jump(&hops, &final_spec, None).await {
+                Ok(pj) => {
+                    return Ok(SmartConnectOutcome::Connected(Box::new(SmartConnection {
+                        mux: pj.mux,
+                        jump_guard: Some(pj.guard),
+                    })));
+                }
+                Err(err) => {
+                    if allow_ssh_fallback
+                        && !spec.explicit_nsh_endpoint
+                        && !is_fingerprint_mismatch_error(&err)
+                    {
+                        return Ok(SmartConnectOutcome::FallbackLegacySsh(format!(
+                            "ProxyJump NSH connection failed: {err:#}"
+                        )));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let effective_proxy_cmd = spec
+        .proxy_command
+        .as_deref()
+        .or_else(|| spec.ssh_config.as_ref().and_then(|c| c.proxy_command.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+
+    if let Some(proxy_cmd) = effective_proxy_cmd {
+        let mut final_spec = spec.clone();
+        if final_spec.pinned_fp.is_none() && !is_loopback_host(&final_spec.host) {
+            final_spec.pinned_fp = load_known_host_fp(&final_spec.host);
+        }
+        match connect_via_proxy_command(proxy_cmd, &final_spec).await {
+            Ok(pj) => {
+                return Ok(SmartConnectOutcome::Connected(Box::new(SmartConnection {
+                    mux: pj.mux,
+                    jump_guard: Some(pj.guard),
+                })));
+            }
+            Err(err) => {
+                if allow_ssh_fallback
+                    && !spec.explicit_nsh_endpoint
+                    && !is_fingerprint_mismatch_error(&err)
+                {
+                    return Ok(SmartConnectOutcome::FallbackLegacySsh(format!(
+                        "ProxyCommand NSH connection failed: {err:#}"
+                    )));
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    match connect_smart(spec, allow_ssh_fallback).await? {
+        AutoConnectOutcome::Connected(mux) => {
+            Ok(SmartConnectOutcome::Connected(Box::new(SmartConnection {
+                mux,
+                jump_guard: None,
+            })))
+        }
+        AutoConnectOutcome::FallbackLegacySsh(reason) => {
+            Ok(SmartConnectOutcome::FallbackLegacySsh(reason))
         }
     }
 }
@@ -1748,6 +1895,7 @@ mod tests {
                 auth_token: None,
                 authorized_keys: Some(auth_keys_path),
                 ephemeral: false,
+                ..Default::default()
             },
         )
         .await

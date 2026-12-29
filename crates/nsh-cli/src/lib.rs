@@ -10,9 +10,14 @@ pub mod agent;
 pub mod auth;
 pub mod auto_connect;
 pub mod client;
+pub mod completions;
+pub mod dir_sync;
 pub mod file_sync;
+pub mod persistent_pty;
+pub mod proxy_jump;
 pub mod rpc_wire;
 pub mod server;
+pub mod ssh_agent;
 pub mod updater;
 
 #[cfg(test)]

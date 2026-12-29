@@ -68,6 +68,24 @@ struct NshdArgs {
     #[arg(long)]
     daemonize: bool,
 
+    /// Enable multi-user mode: resolve per-user `~/.ssh/authorized_keys`, enforce StrictModes,
+    /// and apply user environment / UID execution.
+    #[arg(long)]
+    multi_user: bool,
+
+    /// Enforce OpenSSH StrictModes permissions on authorized_keys and its parent directory
+    /// (defaults to enabled when `--multi-user` is set).
+    #[arg(long, conflicts_with = "no_strict_modes")]
+    strict_modes: bool,
+
+    /// Disable OpenSSH StrictModes permission enforcement on authorized_keys.
+    #[arg(long, conflicts_with = "strict_modes")]
+    no_strict_modes: bool,
+
+    /// Failed authentication attempts per 60 s per IP before temporary lockout (0 disables).
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    rate_limit: u32,
+
     /// Idle session TTL in seconds.
     #[arg(long, default_value_t = 3600)]
     session_ttl_secs: u64,
@@ -186,10 +204,28 @@ async fn async_main(args: NshdArgs) -> Result<()> {
         return run_stdio_server(cfg).await;
     }
 
+    let strict_modes = if args.no_strict_modes {
+        false
+    } else if args.strict_modes {
+        true
+    } else {
+        args.multi_user
+    };
+
+    let rate_limit_max_failures = if args.rate_limit == 0 {
+        None
+    } else {
+        Some(args.rate_limit)
+    };
+
     let auth_opts = NshdAuthOptions {
         auth_token,
         authorized_keys: args.authorized_keys,
         ephemeral: args.ephemeral,
+        multi_user: args.multi_user,
+        strict_modes,
+        enforce_key_options: true,
+        rate_limit_max_failures,
     };
 
     let handle = NshdHandle::start_with_auth(cfg, auth_opts).await?;

@@ -38,6 +38,12 @@ const BULK_THROUGHPUT_GUARD_BPS: f64 = 128.0 * 1024.0;
 pub type SessionAuthHook =
     Arc<dyn Fn(&[u8; 16], &str) -> std::result::Result<(), String> + Send + Sync>;
 
+/// Extended client authentication hook that also receives the authenticated transport peer
+/// socket address (`Option<SocketAddr>`) for `from="cidr"` enforcement and per-IP rate limiting.
+pub type PeerSessionAuthHook = Arc<
+    dyn Fn(&[u8; 16], &str, Option<SocketAddr>) -> std::result::Result<(), String> + Send + Sync,
+>;
+
 /// Configuration for [`AgileSessionClient`] Happy Eyeballs v3, grayhole detection, and
 /// make-before-break QUIC promotion.
 #[derive(Debug, Clone)]
@@ -1875,7 +1881,7 @@ struct AgileServerShared {
     strike_register: Mutex<ZeroRttStrikeRegister>,
     bulk_hub: BulkTransferHub,
     new_session_tx: mpsc::Sender<AgileServerSession>,
-    auth_hook: Option<SessionAuthHook>,
+    auth_hook: Option<PeerSessionAuthHook>,
     total_accepted_sessions: AtomicU64,
     shutdown: AtomicBool,
 }
@@ -1927,6 +1933,22 @@ impl AgileServer {
         identity: &HostIdentity,
         quic_opts: &QuicTransportOptions,
         auth_hook: Option<SessionAuthHook>,
+    ) -> Result<Self> {
+        let peer_hook: Option<PeerSessionAuthHook> = auth_hook.map(|hook| {
+            Arc::new(move |sid: &[u8; 16], term: &str, _peer: Option<SocketAddr>| hook(sid, term))
+                as PeerSessionAuthHook
+        });
+        Self::bind_with_peer_auth(quic_addr, h2_addr, identity, quic_opts, peer_hook).await
+    }
+
+    /// Binds both listeners with explicit [`QuicTransportOptions`] and an optional
+    /// [`PeerSessionAuthHook`] that receives the client's transport peer address.
+    pub async fn bind_with_peer_auth(
+        quic_addr: SocketAddr,
+        h2_addr: SocketAddr,
+        identity: &HostIdentity,
+        quic_opts: &QuicTransportOptions,
+        auth_hook: Option<PeerSessionAuthHook>,
     ) -> Result<Self> {
         let quic_server = Arc::new(QuicServer::bind_with_options(quic_addr, identity, quic_opts)?);
         let h2_server = H2CapsuleServer::bind(h2_addr, identity).await?;
@@ -2122,7 +2144,7 @@ async fn handle_incoming_carrier(shared: Arc<AgileServerShared>, carrier: Carrie
                 }
 
                 if let Some(ref hook) = shared.auth_hook
-                    && let Err(msg) = hook(&session_id, &term)
+                    && let Err(msg) = hook(&session_id, &term, carrier.peer_addr())
                 {
                     send_error_and_close(&carrier, 401, msg).await;
                     return;

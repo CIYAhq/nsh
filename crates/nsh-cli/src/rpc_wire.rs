@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -32,6 +33,12 @@ use crate::agent::exec_rpc::{
     FileReadReq, FileReadResp, FileWriteReq, FileWriteResp, ListDirReq, ListDirResp,
     Osc133Zone as AgentOsc133Zone, SessionSnapshotReq, SessionSnapshotResp,
 };
+use crate::dir_sync::{
+    DirApplyBundleReq, DirApplyBundleResp, DirBoxFuture, DirDeleteReq, DirDeleteResp,
+    DirFetchBundleReq, DirFetchBundleResp, DirListReq, DirListResp, DirSyncRpcClient,
+    LargeFileTransferOutcome,
+};
+use crate::file_sync::FileCopyOptions;
 
 /// Maximum RPC envelope size over `ChannelKind::ExecRpc` (32 MiB).
 pub const MAX_RPC_ENVELOPE_BYTES: usize = 32 * 1024 * 1024;
@@ -56,6 +63,12 @@ pub struct SessionSummary {
     pub cols: u16,
     pub fg_is_shell: bool,
     pub started_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub persistent: bool,
 }
 
 /// Rich server diagnostic telemetry returned by `nshd` for `nsh doctor` and `DoctorPong`.
@@ -84,6 +97,11 @@ pub enum AgentRpcRequest {
     Doctor(DoctorReq),
     ServerDoctor,
     ListSessions,
+    DirList(DirListReq),
+    DirApplyBundle(DirApplyBundleReq),
+    DirFetchBundle(DirFetchBundleReq),
+    DirDelete(DirDeleteReq),
+    KillSession { id_or_name: String },
 }
 
 /// Typed error detail carried inside [`AgentRpcResponse::Error`].
@@ -207,6 +225,11 @@ pub enum AgentRpcResponse {
     Doctor(DoctorResp),
     ServerDoctor(ServerDoctorInfo),
     ListSessions(Vec<SessionSummary>),
+    DirList(DirListResp),
+    DirApplyBundle(DirApplyBundleResp),
+    DirFetchBundle(DirFetchBundleResp),
+    DirDelete(DirDeleteResp),
+    KillSession { killed: bool },
     Error(RpcErrorPayload),
 }
 
@@ -530,6 +553,7 @@ pub struct ClientSessionMux {
     ratchet: Mutex<nsh_crypto::PqRatchetState>,
     demux_abort: tokio::task::AbortHandle,
     dgram_demux_abort: tokio::task::AbortHandle,
+    self_weak: Weak<Self>,
 }
 
 impl ClientSessionMux {
@@ -612,14 +636,170 @@ impl ClientSessionMux {
         })
         .abort_handle();
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             client,
             shared,
             next_channel_id: AtomicU64::new(1),
             ratchet: Mutex::new(ratchet),
             demux_abort,
             dgram_demux_abort,
+            self_weak: weak.clone(),
         })
+    }
+
+    /// Upgrade the internal self-reference to a strong `Arc<ClientSessionMux>`.
+    fn self_arc(&self) -> Result<Arc<Self>> {
+        self.self_weak
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("ClientSessionMux has already been dropped"))
+    }
+
+    /// Wrap this multiplexed session in an explicit [`MuxDirSyncClient`] adapter.
+    pub fn into_dir_sync_client(self: &Arc<Self>) -> Arc<MuxDirSyncClient> {
+        Arc::new(MuxDirSyncClient(Arc::clone(self)))
+    }
+
+    /// Execute a single typed [`AgentRpcRequest`] over an isolated `ChannelKind::ExecRpc` channel.
+    pub async fn call_agent_rpc(
+        &self,
+        req: AgentRpcRequest,
+        timeout: Duration,
+    ) -> std::result::Result<AgentRpcResponse, AgentError> {
+        let encoded = encode_rpc_envelope(&req)
+            .map_err(|e| AgentError::Backend(format!("encode RPC request: {e}")))?;
+
+        let (ch_id, mut rx) = self
+            .open_channel(ChannelKind::ExecRpc, QosTier::Tier2Rpc, "agent-rpc")
+            .await
+            .map_err(|e| AgentError::Backend(format!("open ExecRpc channel: {e}")))?;
+
+        let result = tokio::time::timeout(timeout, async {
+            self.send_channel_data(ch_id, encoded)
+                .await
+                .map_err(|e| AgentError::Backend(format!("send ExecRpc request: {e}")))?;
+
+            let mut buf = BytesMut::new();
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    Frame::ChannelData { data, .. } => {
+                        buf.extend_from_slice(&data);
+                        if let Some(resp) = try_decode_rpc_envelope::<AgentRpcResponse>(&mut buf)
+                            .map_err(|e| AgentError::Backend(format!("decode RPC response: {e}")))?
+                        {
+                            return Ok(resp);
+                        }
+                    }
+                    Frame::ChannelClose { reason, .. } => {
+                        if let Some(resp) = try_decode_rpc_envelope::<AgentRpcResponse>(&mut buf)
+                            .map_err(|e| AgentError::Backend(format!("decode RPC response: {e}")))?
+                        {
+                            return Ok(resp);
+                        }
+                        return Err(AgentError::Backend(format!(
+                            "ExecRpc channel closed before response: {reason}"
+                        )));
+                    }
+                    Frame::ErrorFrame { code, message } => {
+                        return Err(AgentError::Backend(format!(
+                            "remote transport error ({code}): {message}"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Err(AgentError::Backend(
+                "ExecRpc channel ended unexpectedly".into(),
+            ))
+        })
+        .await;
+
+        let _ = self
+            .send_frame(Frame::ChannelClose {
+                channel_id: ch_id,
+                exit_code: Some(0),
+                reason: "rpc_client_done".into(),
+            })
+            .await;
+        self.unregister_channel(ch_id).await;
+
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err(AgentError::Timeout {
+                id: format!("rpc-{ch_id}"),
+                timeout_ms: timeout.as_millis() as u64,
+            }),
+        }
+    }
+
+    /// List a remote directory tree for recursive `nsh cp -r` directory synchronization.
+    pub async fn dir_list(&self, req: DirListReq) -> Result<DirListResp> {
+        match self
+            .call_agent_rpc(AgentRpcRequest::DirList(req), Duration::from_secs(120))
+            .await?
+        {
+            AgentRpcResponse::DirList(resp) => Ok(resp),
+            AgentRpcResponse::Error(e) => Err(e.into_agent_error().into()),
+            other => bail!("unexpected RPC response for DirList: {other:?}"),
+        }
+    }
+
+    /// Apply a Zstd mini-bundle of tiny files/directories/symlinks under a remote root.
+    pub async fn dir_apply_bundle(&self, req: DirApplyBundleReq) -> Result<DirApplyBundleResp> {
+        match self
+            .call_agent_rpc(
+                AgentRpcRequest::DirApplyBundle(req),
+                Duration::from_secs(120),
+            )
+            .await?
+        {
+            AgentRpcResponse::DirApplyBundle(resp) => Ok(resp),
+            AgentRpcResponse::Error(e) => Err(e.into_agent_error().into()),
+            other => bail!("unexpected RPC response for DirApplyBundle: {other:?}"),
+        }
+    }
+
+    /// Fetch a Zstd mini-bundle of tiny files/directories/symlinks from a remote root.
+    pub async fn dir_fetch_bundle(&self, req: DirFetchBundleReq) -> Result<DirFetchBundleResp> {
+        match self
+            .call_agent_rpc(
+                AgentRpcRequest::DirFetchBundle(req),
+                Duration::from_secs(120),
+            )
+            .await?
+        {
+            AgentRpcResponse::DirFetchBundle(resp) => Ok(resp),
+            AgentRpcResponse::Error(e) => Err(e.into_agent_error().into()),
+            other => bail!("unexpected RPC response for DirFetchBundle: {other:?}"),
+        }
+    }
+
+    /// Delete extraneous relative paths inside a remote sync root (`nsh cp -r --delete`).
+    pub async fn dir_delete(&self, req: DirDeleteReq) -> Result<DirDeleteResp> {
+        match self
+            .call_agent_rpc(AgentRpcRequest::DirDelete(req), Duration::from_secs(120))
+            .await?
+        {
+            AgentRpcResponse::DirDelete(resp) => Ok(resp),
+            AgentRpcResponse::Error(e) => Err(e.into_agent_error().into()),
+            other => bail!("unexpected RPC response for DirDelete: {other:?}"),
+        }
+    }
+
+    /// Terminate a persistent remote PTY session by exact ID, name, or unique ID prefix.
+    pub async fn kill_session(&self, id_or_name: &str) -> Result<bool> {
+        match self
+            .call_agent_rpc(
+                AgentRpcRequest::KillSession {
+                    id_or_name: id_or_name.to_owned(),
+                },
+                Duration::from_secs(30),
+            )
+            .await?
+        {
+            AgentRpcResponse::KillSession { killed } => Ok(killed),
+            AgentRpcResponse::Error(e) => Err(e.into_agent_error().into()),
+            other => bail!("unexpected RPC response for KillSession: {other:?}"),
+        }
     }
 
     /// Access the underlying [`AgileSessionClient`].
@@ -802,6 +982,148 @@ impl Drop for ClientSessionMux {
     }
 }
 
+impl DirSyncRpcClient for ClientSessionMux {
+    fn dir_list(&self, req: DirListReq) -> DirBoxFuture<'_, Result<DirListResp>> {
+        Box::pin(async move { ClientSessionMux::dir_list(self, req).await })
+    }
+
+    fn dir_apply_bundle(
+        &self,
+        req: DirApplyBundleReq,
+    ) -> DirBoxFuture<'_, Result<DirApplyBundleResp>> {
+        Box::pin(async move { ClientSessionMux::dir_apply_bundle(self, req).await })
+    }
+
+    fn dir_fetch_bundle(
+        &self,
+        req: DirFetchBundleReq,
+    ) -> DirBoxFuture<'_, Result<DirFetchBundleResp>> {
+        Box::pin(async move { ClientSessionMux::dir_fetch_bundle(self, req).await })
+    }
+
+    fn dir_delete(&self, req: DirDeleteReq) -> DirBoxFuture<'_, Result<DirDeleteResp>> {
+        Box::pin(async move { ClientSessionMux::dir_delete(self, req).await })
+    }
+
+    fn upload_large_file<'a>(
+        &'a self,
+        local_src: &'a Path,
+        remote_dst: &'a str,
+        opts: FileCopyOptions,
+    ) -> DirBoxFuture<'a, Result<LargeFileTransferOutcome>> {
+        Box::pin(async move {
+            let mux = self.self_arc()?;
+            let report = crate::file_sync::run_file_copy_with_options(
+                mux,
+                local_src,
+                Path::new(remote_dst),
+                true,
+                opts,
+            )
+            .await?;
+            Ok(LargeFileTransferOutcome {
+                total_bytes: report.stats.total_bytes,
+                wire_bytes: report.telemetry.wire_bytes,
+            })
+        })
+    }
+
+    fn download_large_file<'a>(
+        &'a self,
+        remote_src: &'a str,
+        local_dst: &'a Path,
+        opts: FileCopyOptions,
+    ) -> DirBoxFuture<'a, Result<LargeFileTransferOutcome>> {
+        Box::pin(async move {
+            let mux = self.self_arc()?;
+            let report = crate::file_sync::run_file_copy_with_options(
+                mux,
+                Path::new(remote_src),
+                local_dst,
+                false,
+                opts,
+            )
+            .await?;
+            Ok(LargeFileTransferOutcome {
+                total_bytes: report.stats.total_bytes,
+                wire_bytes: report.telemetry.wire_bytes,
+            })
+        })
+    }
+}
+
+/// Newtype wrapper around `Arc<ClientSessionMux>` implementing [`DirSyncRpcClient`].
+#[derive(Clone)]
+pub struct MuxDirSyncClient(pub Arc<ClientSessionMux>);
+
+impl DirSyncRpcClient for MuxDirSyncClient {
+    fn dir_list(&self, req: DirListReq) -> DirBoxFuture<'_, Result<DirListResp>> {
+        Box::pin(async move { self.0.dir_list(req).await })
+    }
+
+    fn dir_apply_bundle(
+        &self,
+        req: DirApplyBundleReq,
+    ) -> DirBoxFuture<'_, Result<DirApplyBundleResp>> {
+        Box::pin(async move { self.0.dir_apply_bundle(req).await })
+    }
+
+    fn dir_fetch_bundle(
+        &self,
+        req: DirFetchBundleReq,
+    ) -> DirBoxFuture<'_, Result<DirFetchBundleResp>> {
+        Box::pin(async move { self.0.dir_fetch_bundle(req).await })
+    }
+
+    fn dir_delete(&self, req: DirDeleteReq) -> DirBoxFuture<'_, Result<DirDeleteResp>> {
+        Box::pin(async move { self.0.dir_delete(req).await })
+    }
+
+    fn upload_large_file<'a>(
+        &'a self,
+        local_src: &'a Path,
+        remote_dst: &'a str,
+        opts: FileCopyOptions,
+    ) -> DirBoxFuture<'a, Result<LargeFileTransferOutcome>> {
+        Box::pin(async move {
+            let report = crate::file_sync::run_file_copy_with_options(
+                Arc::clone(&self.0),
+                local_src,
+                Path::new(remote_dst),
+                true,
+                opts,
+            )
+            .await?;
+            Ok(LargeFileTransferOutcome {
+                total_bytes: report.stats.total_bytes,
+                wire_bytes: report.telemetry.wire_bytes,
+            })
+        })
+    }
+
+    fn download_large_file<'a>(
+        &'a self,
+        remote_src: &'a str,
+        local_dst: &'a Path,
+        opts: FileCopyOptions,
+    ) -> DirBoxFuture<'a, Result<LargeFileTransferOutcome>> {
+        Box::pin(async move {
+            let report = crate::file_sync::run_file_copy_with_options(
+                Arc::clone(&self.0),
+                Path::new(remote_src),
+                local_dst,
+                false,
+                opts,
+            )
+            .await?;
+            Ok(LargeFileTransferOutcome {
+                total_bytes: report.stats.total_bytes,
+                wire_bytes: report.telemetry.wire_bytes,
+            })
+        })
+    }
+}
+
 /// Extract the logical channel/flow ID used to route a frame to a channel subscriber.
 pub fn frame_routing_channel_id(frame: &Frame) -> Option<u64> {
     match frame {
@@ -841,77 +1163,7 @@ impl RemoteAgentBackend {
 
     /// Execute a single typed `AgentRpcRequest` on an isolated `ChannelKind::ExecRpc` channel.
     pub async fn call_rpc(&self, req: AgentRpcRequest) -> std::result::Result<AgentRpcResponse, AgentError> {
-        let encoded = encode_rpc_envelope(&req)
-            .map_err(|e| AgentError::Backend(format!("encode RPC request: {e}")))?;
-
-        let (ch_id, mut rx) = self
-            .mux
-            .open_channel(
-                ChannelKind::ExecRpc,
-                QosTier::Tier2Rpc,
-                "agent-rpc",
-            )
-            .await
-            .map_err(|e| AgentError::Backend(format!("open ExecRpc channel: {e}")))?;
-
-        let result = tokio::time::timeout(self.rpc_timeout, async {
-            self.mux
-                .send_channel_data(ch_id, encoded)
-                .await
-                .map_err(|e| AgentError::Backend(format!("send ExecRpc request: {e}")))?;
-
-            let mut buf = BytesMut::new();
-            while let Some(frame) = rx.recv().await {
-                match frame {
-                    Frame::ChannelData { data, .. } => {
-                        buf.extend_from_slice(&data);
-                        if let Some(resp) = try_decode_rpc_envelope::<AgentRpcResponse>(&mut buf)
-                            .map_err(|e| AgentError::Backend(format!("decode RPC response: {e}")))?
-                        {
-                            return Ok(resp);
-                        }
-                    }
-                    Frame::ChannelClose { reason, .. } => {
-                        if let Some(resp) = try_decode_rpc_envelope::<AgentRpcResponse>(&mut buf)
-                            .map_err(|e| AgentError::Backend(format!("decode RPC response: {e}")))?
-                        {
-                            return Ok(resp);
-                        }
-                        return Err(AgentError::Backend(format!(
-                            "ExecRpc channel closed before response: {reason}"
-                        )));
-                    }
-                    Frame::ErrorFrame { code, message } => {
-                        return Err(AgentError::Backend(format!(
-                            "remote transport error ({code}): {message}"
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-            Err(AgentError::Backend(
-                "ExecRpc channel ended unexpectedly".into(),
-            ))
-        })
-        .await;
-
-        let _ = self
-            .mux
-            .send_frame(Frame::ChannelClose {
-                channel_id: ch_id,
-                exit_code: Some(0),
-                reason: "rpc_client_done".into(),
-            })
-            .await;
-        self.mux.unregister_channel(ch_id).await;
-
-        match result {
-            Ok(inner) => inner,
-            Err(_) => Err(AgentError::Timeout {
-                id: format!("rpc-{ch_id}"),
-                timeout_ms: self.rpc_timeout.as_millis() as u64,
-            }),
-        }
+        self.mux.call_agent_rpc(req, self.rpc_timeout).await
     }
 
     /// Fetch rich server diagnostics (`ServerDoctorInfo`) from `nshd`.
@@ -930,6 +1182,11 @@ impl RemoteAgentBackend {
             AgentRpcResponse::Error(e) => Err(e.into_agent_error().into()),
             other => bail!("unexpected RPC response for ListSessions: {other:?}"),
         }
+    }
+
+    /// Terminate a persistent remote PTY session by exact ID, name, or unique ID prefix.
+    pub async fn kill_session(&self, id_or_name: &str) -> Result<bool> {
+        self.mux.kill_session(id_or_name).await
     }
 }
 

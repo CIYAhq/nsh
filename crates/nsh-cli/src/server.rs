@@ -32,7 +32,7 @@ use nsh_pty::{
 };
 use nsh_transport::{
     AcceptedBulkStream, AgileServer, AgileServerSession, CarrierKind, CarrierMetrics,
-    QuicTransportOptions, StdioCarrier,
+    PeerSessionAuthHook, QuicTransportOptions, StdioCarrier,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -44,6 +44,8 @@ use crate::agent::exec_rpc::{
     AgentBackend, AgentError, DoctorResp, LocalProcessBackend, SessionSnapshotReq,
     SessionSnapshotResp, strip_ansi_escapes,
 };
+use crate::auth::{AuthRateLimiter, PeerAuthConfig, PeerAuthPolicy, PeerAuthPolicyMap};
+use crate::persistent_pty::{AttachedPtyHandle, PersistentPtyEvent, PersistentPtyManager};
 use crate::rpc_wire::{
     AgentRpcRequest, AgentRpcResponse, RpcErrorPayload, ServerDoctorInfo, SessionSummary,
     compute_rekey_confirm_mac, derive_initial_ratchet_root, encode_rpc_envelope,
@@ -81,14 +83,39 @@ impl Default for NshdConfig {
 }
 
 /// Client authentication and ephemeral lifecycle options for [`NshdHandle::start_with_auth`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NshdAuthOptions {
     /// Optional one-time hex bearer token required in `SessionInit.term`.
     pub auth_token: Option<String>,
-    /// Optional path to an OpenSSH `authorized_keys` file containing allowed `ssh-ed25519` keys.
+    /// Optional path to an OpenSSH `authorized_keys` file containing allowed public keys.
     pub authorized_keys: Option<PathBuf>,
     /// Ephemeral single-use daemon mode (auto-exits cleanly after idle / session completion).
     pub ephemeral: bool,
+    /// Enable per-user `~/.ssh/authorized_keys` lookup and OS user execution.
+    pub multi_user: bool,
+    /// Enforce OpenSSH `StrictModes` permissions on `authorized_keys` and its parent directory.
+    pub strict_modes: bool,
+    /// Enforce full OpenSSH `authorized_keys` options (`command=`, `restrict`, `from=`,
+    /// `expiry-time=`, `cert-authority`, multi-algorithm & FIDO2 keys). When `false`,
+    /// falls back to legacy unrestricted `ssh-ed25519`-only auth hook.
+    pub enforce_key_options: bool,
+    /// Failed authentication attempts per 60 s per IP before temporary lockout
+    /// (`None` disables per-IP rate limiting).
+    pub rate_limit_max_failures: Option<u32>,
+}
+
+impl Default for NshdAuthOptions {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            authorized_keys: None,
+            ephemeral: false,
+            multi_user: false,
+            strict_modes: false,
+            enforce_key_options: true,
+            rate_limit_max_failures: Some(10),
+        }
+    }
 }
 
 /// Reason an ephemeral `nshd` instance triggered automatic shutdown.
@@ -119,11 +146,20 @@ pub(crate) struct SharedServerState {
     audit_chain: StdMutex<AuditChain>,
     audit_log_path: Option<PathBuf>,
     pty_registry: RwLock<HashMap<(String, u64), Arc<PtyRegistryEntry>>>,
+    persistent_ptys: PersistentPtyManager,
+    auth_policies: PeerAuthPolicyMap,
+    multi_user: bool,
     active_sessions: AtomicUsize,
 }
 
 impl SharedServerState {
-    fn new(identity: &HostIdentity, audit_log_path: Option<PathBuf>) -> Result<Self> {
+    fn new(
+        identity: &HostIdentity,
+        audit_log_path: Option<PathBuf>,
+        session_ttl_secs: u64,
+        auth_policies: PeerAuthPolicyMap,
+        multi_user: bool,
+    ) -> Result<Self> {
         let audit_chain = match identity.ed25519_key_pair() {
             Ok(kp) => AuditChain::new(kp),
             Err(_) => AuditChain::generate().context("generate audit chain key")?,
@@ -142,6 +178,9 @@ impl SharedServerState {
             audit_chain: StdMutex::new(audit_chain),
             audit_log_path,
             pty_registry: RwLock::new(HashMap::new()),
+            persistent_ptys: PersistentPtyManager::new(Duration::from_secs(session_ttl_secs)),
+            auth_policies,
+            multi_user,
             active_sessions: AtomicUsize::new(0),
         })
     }
@@ -201,6 +240,7 @@ pub struct NshdHandle {
     server: Arc<AgileServer>,
     shared: Arc<SharedServerState>,
     accept_abort: tokio::task::AbortHandle,
+    reap_abort: tokio::task::AbortHandle,
     shutdown_flag: Arc<AtomicBool>,
 }
 
@@ -239,32 +279,83 @@ impl NshdHandle {
 
         let authorized_keys_path = match auth_opts.authorized_keys {
             Some(path) => {
-                let keys = crate::auth::load_authorized_keys_file(&path)?;
-                if keys.is_empty() && auth_token.is_none() {
-                    bail!(
-                        "authorized_keys file {} contains no valid unrestricted ssh-ed25519 public keys",
-                        path.display()
-                    );
+                if auth_opts.enforce_key_options {
+                    let entries = crate::auth::load_authorized_keys_entries(&path)?;
+                    if entries.is_empty() && auth_token.is_none() && !auth_opts.multi_user {
+                        bail!(
+                            "authorized_keys file {} contains no valid public key entries",
+                            path.display()
+                        );
+                    }
+                } else {
+                    let keys = crate::auth::load_authorized_keys_file(&path)?;
+                    if keys.is_empty() && auth_token.is_none() {
+                        bail!(
+                            "authorized_keys file {} contains no valid unrestricted ssh-ed25519 public keys",
+                            path.display()
+                        );
+                    }
                 }
                 Some(path)
             }
             None => None,
         };
 
-        let auth_hook = crate::auth::build_auth_hook_live(
-            auth_token,
-            authorized_keys_path,
-            fingerprint.clone(),
-        );
+        let (peer_auth_hook, auth_policies): (Option<PeerSessionAuthHook>, PeerAuthPolicyMap) =
+            if auth_token.is_some() || authorized_keys_path.is_some() || auth_opts.multi_user {
+                if auth_opts.enforce_key_options {
+                    let rate_limiter = auth_opts
+                        .rate_limit_max_failures
+                        .filter(|&n| n > 0)
+                        .map(|max_failures| {
+                            Arc::new(AuthRateLimiter::new(
+                                max_failures,
+                                Duration::from_secs(60),
+                                Duration::from_secs(60),
+                            ))
+                        });
+                    let default_user = current_os_username();
+                    let (hook, policies) = crate::auth::build_nshd_peer_auth_hook(PeerAuthConfig {
+                        token: auth_token,
+                        authorized_keys_path,
+                        server_fp: fingerprint.clone(),
+                        strict_modes: auth_opts.strict_modes,
+                        multi_user: auth_opts.multi_user,
+                        default_user,
+                        rate_limiter,
+                    });
+                    (Some(hook), policies)
+                } else {
+                    let legacy_hook = crate::auth::build_auth_hook_live(
+                        auth_token,
+                        authorized_keys_path,
+                        fingerprint.clone(),
+                    )
+                    .map(|hook| {
+                        Arc::new(move |sid: &[u8; 16], term: &str, _peer: Option<SocketAddr>| {
+                            hook(sid, term)
+                        }) as PeerSessionAuthHook
+                    });
+                    (legacy_hook, Arc::new(StdMutex::new(HashMap::new())))
+                }
+            } else {
+                (None, Arc::new(StdMutex::new(HashMap::new())))
+            };
 
-        let shared = Arc::new(SharedServerState::new(&identity, config.audit_log.clone())?);
+        let shared = Arc::new(SharedServerState::new(
+            &identity,
+            config.audit_log.clone(),
+            config.session_ttl_secs,
+            auth_policies,
+            auth_opts.multi_user,
+        )?);
         let server = Arc::new(
-            AgileServer::bind_with_auth(
+            AgileServer::bind_with_peer_auth(
                 config.quic_listen,
                 config.h2_listen,
                 &identity,
                 &QuicTransportOptions::default(),
-                auth_hook,
+                peer_auth_hook,
             )
             .await
             .context("bind AgileServer (QUIC + H2/TCP)")?,
@@ -294,11 +385,25 @@ impl NshdHandle {
         })
         .abort_handle();
 
+        let reap_shared = Arc::clone(&shared);
+        let reap_flag = Arc::clone(&shutdown_flag);
+        let reap_abort = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.tick().await;
+            while !reap_flag.load(Ordering::Relaxed) {
+                interval.tick().await;
+                reap_shared.persistent_ptys.reap_expired().await;
+            }
+        })
+        .abort_handle();
+
         info!(
             %quic_addr,
             %h2_addr,
             %fingerprint,
             ephemeral = auth_opts.ephemeral,
+            multi_user = auth_opts.multi_user,
+            strict_modes = auth_opts.strict_modes,
             "nshd listening on QUIC (P0) and H2/TCP (P1)"
         );
 
@@ -310,6 +415,7 @@ impl NshdHandle {
             server,
             shared,
             accept_abort,
+            reap_abort,
             shutdown_flag,
         })
     }
@@ -388,7 +494,14 @@ impl NshdHandle {
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Relaxed);
         self.accept_abort.abort();
+        self.reap_abort.abort();
         self.server.shutdown();
+        let ptys = self.shared.persistent_ptys.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                ptys.shutdown_all().await;
+            });
+        }
     }
 }
 
@@ -418,7 +531,13 @@ pub async fn serve_stdio_carrier(carrier: StdioCarrier, config: NshdConfig) -> R
     )
     .or_else(|_| HostIdentity::generate_default())
     .context("initialize host identity for stdio mode")?;
-    let shared = Arc::new(SharedServerState::new(&identity, config.audit_log.clone())?);
+    let shared = Arc::new(SharedServerState::new(
+        &identity,
+        config.audit_log.clone(),
+        config.session_ttl_secs,
+        Arc::new(StdMutex::new(HashMap::new())),
+        false,
+    )?);
 
     // Perform lightweight SessionInit handshake if the peer sends one first, or serve immediately.
     let mut session_id = generate_session_id();
@@ -634,12 +753,29 @@ async fn handle_session_with_initial(
     let mut last_carrier = init_metrics.kind;
     let mut last_epoch = transport.carrier_epoch().await;
 
-    let current_user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+    let policy: Option<PeerAuthPolicy> = {
+        shared
+            .auth_policies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&sid)
+            .cloned()
+    };
+
+    let current_user = policy
+        .as_ref()
+        .and_then(|p| p.authenticated_user.clone())
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+    let auth_tier = policy
+        .as_ref()
+        .filter(|p| !p.auth_method.is_empty())
+        .map(|p| p.auth_method.clone())
+        .unwrap_or_else(|| "pq-tls13".into());
     shared.record_audit(AuditEvent::SessionStart {
         session_id: sid_hex.clone(),
         user: current_user,
         remote_addr: init_metrics.kind.as_str().to_owned(),
-        auth_tier: "pq-tls13".into(),
+        auth_tier,
         pq_suite: init_metrics.pq_suite_id,
         kx_group: init_metrics.kx_group.clone(),
     });
@@ -677,6 +813,7 @@ async fn handle_session_with_initial(
             &sid_hex,
             &channels,
             &ratchet,
+            &policy,
         )
         .await;
     }
@@ -709,6 +846,7 @@ async fn handle_session_with_initial(
             &sid_hex,
             &channels,
             &ratchet,
+            &policy,
         )
         .await;
     }
@@ -716,10 +854,17 @@ async fn handle_session_with_initial(
     dgram_task.abort();
     channels.lock().await.clear();
 
-    // Clean up any PTY registry entries belonging to this session.
+    // Clean up any PTY registry entries and resolved auth policy belonging to this session.
     {
         let mut reg = shared.pty_registry.write().await;
         reg.retain(|(s, _), _| s != &sid_hex);
+    }
+    {
+        shared
+            .auth_policies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&sid);
     }
 
     shared.active_sessions.fetch_sub(1, Ordering::Relaxed);
@@ -731,6 +876,7 @@ async fn handle_session_with_initial(
     transport.close().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_session_frame(
     frame: Frame,
     transport: &SessionTransport,
@@ -739,6 +885,7 @@ async fn dispatch_session_frame(
     sid_hex: &str,
     channels: &Arc<Mutex<HashMap<u64, mpsc::Sender<Frame>>>>,
     ratchet: &Arc<Mutex<PqRatchetState>>,
+    policy: &Option<PeerAuthPolicy>,
 ) {
     match frame {
         Frame::DoctorPing {
@@ -802,9 +949,41 @@ async fn dispatch_session_frame(
         Frame::ChannelOpen {
             channel_id,
             kind,
-            target,
+            mut target,
             ..
         } => {
+            // Enforce PeerAuthPolicy restrictions before allocating channels or spawning processes.
+            match kind {
+                ChannelKind::Pty if policy.as_ref().is_some_and(|p| !p.allow_pty) => {
+                    let _ = transport
+                        .send_frame(Frame::ErrorFrame {
+                            code: 403,
+                            message: "PTY allocation disabled by authorized_keys policy".into(),
+                        })
+                        .await;
+                    return;
+                }
+                ChannelKind::TcpForward | ChannelKind::UdpForward | ChannelKind::UnixForward
+                    if policy.as_ref().is_some_and(|p| !p.allow_port_forwarding) =>
+                {
+                    let _ = transport
+                        .send_frame(Frame::ErrorFrame {
+                            code: 403,
+                            message: "port forwarding disabled by authorized_keys policy".into(),
+                        })
+                        .await;
+                    return;
+                }
+                _ => {}
+            }
+
+            let forced_command = policy.as_ref().and_then(|p| p.forced_command.clone());
+            if matches!(kind, ChannelKind::Exec)
+                && let Some(ref cmd) = forced_command
+            {
+                target = cmd.clone();
+            }
+
             let (tx, rx) = mpsc::channel::<Frame>(256);
             channels.lock().await.insert(channel_id, tx);
 
@@ -812,18 +991,57 @@ async fn dispatch_session_frame(
             let s_clone = Arc::clone(shared);
             let ch_map = Arc::clone(channels);
             let sid_str = sid_hex.to_owned();
+            let policy_clone = policy.clone();
 
             tokio::spawn(async move {
                 match kind {
                     ChannelKind::Pty => {
-                        handle_pty_channel(channel_id, target, rx, t_clone, s_clone, sid_str).await;
+                        if forced_command.is_none()
+                            && let Some(persist_req) = parse_persistent_pty_target(&target)
+                        {
+                            handle_persistent_pty_channel(
+                                channel_id,
+                                persist_req,
+                                rx,
+                                t_clone,
+                                s_clone,
+                            )
+                            .await;
+                        } else {
+                            handle_pty_channel(
+                                channel_id,
+                                target,
+                                forced_command,
+                                rx,
+                                t_clone,
+                                s_clone,
+                                sid_str,
+                            )
+                            .await;
+                        }
                     }
                     ChannelKind::Exec => {
-                        handle_exec_channel(channel_id, target, rx, t_clone, s_clone, sid_str)
-                            .await;
+                        handle_exec_channel(
+                            channel_id,
+                            target,
+                            policy_clone,
+                            rx,
+                            t_clone,
+                            s_clone,
+                            sid_str,
+                        )
+                        .await;
                     }
                     ChannelKind::ExecRpc => {
-                        handle_exec_rpc_channel(channel_id, rx, t_clone, s_clone, sid_str).await;
+                        handle_exec_rpc_channel(
+                            channel_id,
+                            policy_clone,
+                            rx,
+                            t_clone,
+                            s_clone,
+                            sid_str,
+                        )
+                        .await;
                     }
                     ChannelKind::FileSync => {
                         handle_file_sync_channel(channel_id, target, rx, t_clone, s_clone, sid_str)
@@ -904,20 +1122,326 @@ fn parse_pty_target(target: &str) -> (u16, u16, String) {
     (24, 80, trimmed.to_owned())
 }
 
+enum PersistentPtyRequest {
+    CreateUnnamed {
+        rows: u16,
+        cols: u16,
+        cmd: String,
+    },
+    CreateOrAttach {
+        rows: u16,
+        cols: u16,
+        name: String,
+        cmd: String,
+    },
+    Attach {
+        rows: u16,
+        cols: u16,
+        id_or_name: Option<String>,
+    },
+}
+
+fn parse_persistent_pty_target(target: &str) -> Option<PersistentPtyRequest> {
+    let trimmed = target.trim();
+    let (rows, cols, rest) = if let Some((dims_part, after)) = trimmed.split_once(':')
+        && let Some((r_s, c_s)) = dims_part.split_once('x')
+        && let (Ok(r), Ok(c)) = (r_s.parse::<u16>(), c_s.parse::<u16>())
+    {
+        (r.max(1), c.max(1), after)
+    } else {
+        (24, 80, trimmed)
+    };
+
+    if rest == "__persist__" {
+        return Some(PersistentPtyRequest::CreateUnnamed {
+            rows,
+            cols,
+            cmd: "shell".to_owned(),
+        });
+    }
+    if let Some(after) = rest.strip_prefix("__persist__:") {
+        let (name_part, cmd_part) = match after.split_once(':') {
+            Some((n, c)) => (n.trim(), c.trim()),
+            None => (after.trim(), ""),
+        };
+        let cmd = if cmd_part.is_empty() {
+            "shell".to_owned()
+        } else {
+            cmd_part.to_owned()
+        };
+        if name_part.is_empty() {
+            return Some(PersistentPtyRequest::CreateUnnamed { rows, cols, cmd });
+        }
+        return Some(PersistentPtyRequest::CreateOrAttach {
+            rows,
+            cols,
+            name: name_part.to_owned(),
+            cmd,
+        });
+    }
+    if rest == "__attach__" {
+        return Some(PersistentPtyRequest::Attach {
+            rows,
+            cols,
+            id_or_name: None,
+        });
+    }
+    if let Some(after) = rest.strip_prefix("__attach__:") {
+        let key = after.trim();
+        return Some(PersistentPtyRequest::Attach {
+            rows,
+            cols,
+            id_or_name: if key.is_empty() {
+                None
+            } else {
+                Some(key.to_owned())
+            },
+        });
+    }
+    None
+}
+
+async fn handle_persistent_pty_channel(
+    channel_id: u64,
+    req: PersistentPtyRequest,
+    mut rx: mpsc::Receiver<Frame>,
+    transport: SessionTransport,
+    shared: Arc<SharedServerState>,
+) {
+    let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
+    let attached_res: Result<AttachedPtyHandle> = match req {
+        PersistentPtyRequest::CreateUnnamed { rows, cols, cmd } => {
+            shared
+                .persistent_ptys
+                .create(None, &cmd, rows, cols, &term)
+                .await
+        }
+        PersistentPtyRequest::CreateOrAttach {
+            rows,
+            cols,
+            name,
+            cmd,
+        } => shared
+            .persistent_ptys
+            .create_or_attach(&name, &cmd, rows, cols, &term)
+            .await
+            .map(|(handle, _)| handle),
+        PersistentPtyRequest::Attach {
+            rows,
+            cols,
+            id_or_name,
+        } => {
+            shared
+                .persistent_ptys
+                .attach(id_or_name.as_deref(), rows, cols)
+                .await
+        }
+    };
+
+    let mut attached = match attached_res {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = transport
+                .send_frame(Frame::ChannelClose {
+                    channel_id,
+                    exit_code: Some(1),
+                    reason: format!("persistent PTY failed: {err}"),
+                })
+                .await;
+            return;
+        }
+    };
+
+    // Deliver initial VT/kernel state snapshot and scrollback replay immediately on attach.
+    let _ = transport
+        .send_frame(snapshot_to_pty_state_frame(
+            channel_id,
+            &attached.initial_snapshot,
+        ))
+        .await;
+    if !attached.initial_replay.is_empty() {
+        let _ = transport
+            .send_channel_data(channel_id, attached.initial_replay.clone())
+            .await;
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(delta) = build_shadow_delta(&cwd, DEFAULT_MAX_CWD_ENTRIES)
+    {
+        let _ = transport
+            .send_frame(shadow_delta_to_frame(channel_id, &delta))
+            .await;
+    }
+
+    let mut pty_in_offset: u64 = 0;
+    let mut last_sigint: Option<Instant> = None;
+    let mut last_sigint_seq: u16 = 0;
+    let mut exit_code: Option<i32> = None;
+    let mut detach_reason: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            maybe_ev = attached.rx.recv() => {
+                match maybe_ev {
+                    Some(PersistentPtyEvent::Output(chunk)) => {
+                        if transport.send_channel_data(channel_id, chunk).await.is_err() {
+                            detach_reason = Some("detached".into());
+                            break;
+                        }
+                    }
+                    Some(PersistentPtyEvent::StateChanged(snap)) => {
+                        let _ = transport
+                            .send_frame(snapshot_to_pty_state_frame(channel_id, &snap))
+                            .await;
+                    }
+                    Some(PersistentPtyEvent::CwdChanged(new_cwd)) => {
+                        if let Ok(delta) = build_shadow_delta(Path::new(&new_cwd), DEFAULT_MAX_CWD_ENTRIES) {
+                            let _ = transport
+                                .send_frame(shadow_delta_to_frame(channel_id, &delta))
+                                .await;
+                        }
+                    }
+                    Some(PersistentPtyEvent::Exited(code)) => {
+                        exit_code = Some(code);
+                        break;
+                    }
+                    None => {
+                        detach_reason = Some("displaced".into());
+                        break;
+                    }
+                }
+            }
+            maybe_frame = rx.recv() => {
+                let Some(frame) = maybe_frame else {
+                    detach_reason = Some("detached".into());
+                    break;
+                };
+                match frame {
+                    Frame::ChannelData { offset, data, .. } => {
+                        let end = offset.saturating_add(data.len() as u64);
+                        if end > pty_in_offset {
+                            let skip = pty_in_offset.saturating_sub(offset) as usize;
+                            let fresh = &data[skip..];
+                            if attached.write_input(fresh).await.is_err() {
+                                break;
+                            }
+                            pty_in_offset = end;
+                        }
+                    }
+                    Frame::KeystrokeShadow {
+                        base_input_seq,
+                        strokes,
+                        ..
+                    } => {
+                        let mut cur = base_input_seq;
+                        let mut write_failed = false;
+                        for stroke in &strokes {
+                            let next = cur.saturating_add(stroke.len() as u64);
+                            if cur <= pty_in_offset && next > pty_in_offset {
+                                let skip = (pty_in_offset - cur) as usize;
+                                let fresh = &stroke[skip..];
+                                if attached.write_input(fresh).await.is_err() {
+                                    write_failed = true;
+                                    break;
+                                }
+                                pty_in_offset = next;
+                            } else if cur > pty_in_offset {
+                                break;
+                            }
+                            cur = next;
+                        }
+                        if write_failed {
+                            break;
+                        }
+                    }
+                    Frame::PtySignal {
+                        signal,
+                        rows,
+                        cols,
+                        xpixel,
+                        ypixel,
+                        ..
+                    } => {
+                        if signal == libc::SIGWINCH as u8 || (signal == 0 && rows > 0 && cols > 0) {
+                            let _ = attached.resize(rows, cols, xpixel, ypixel).await;
+                        } else if signal == libc::SIGINT as u8 {
+                            let now = Instant::now();
+                            if xpixel != 0 {
+                                if xpixel == last_sigint_seq {
+                                    continue;
+                                }
+                                last_sigint_seq = xpixel;
+                            } else if last_sigint
+                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(80))
+                            {
+                                continue;
+                            }
+                            last_sigint = Some(now);
+                            let _ = attached.send_sigint().await;
+                        }
+                    }
+                    Frame::ChannelClose { reason, .. } => {
+                        detach_reason = Some(if reason.is_empty() {
+                            "detached".into()
+                        } else {
+                            reason
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Always detach cleanly WITHOUT killing the background persistent PTY!
+    attached.detach().await;
+
+    let (close_code, close_reason) = match exit_code {
+        Some(code) => (Some(code), "pty_exited".into()),
+        None => (
+            Some(0),
+            detach_reason.unwrap_or_else(|| "detached".into()),
+        ),
+    };
+    let _ = transport
+        .send_frame(Frame::ChannelClose {
+            channel_id,
+            exit_code: close_code,
+            reason: close_reason,
+        })
+        .await;
+}
+
 async fn handle_pty_channel(
     channel_id: u64,
     target: String,
+    forced_command: Option<String>,
     mut rx: mpsc::Receiver<Frame>,
     transport: SessionTransport,
     shared: Arc<SharedServerState>,
     sid_hex: String,
 ) {
-    let (rows, cols, shell) = parse_pty_target(&target);
+    let (rows, cols, parsed_shell) = parse_pty_target(&target);
+    let (spawn_prog, spawn_args, shell): (String, Vec<String>, String) = match forced_command {
+        Some(cmd) => {
+            let trimmed = cmd.trim();
+            if !trimmed.chars().any(char::is_whitespace) && Path::new(trimmed).is_file() {
+                (trimmed.to_owned(), Vec::new(), trimmed.to_owned())
+            } else {
+                (
+                    "/bin/sh".to_owned(),
+                    vec!["-c".to_owned(), trimmed.to_owned()],
+                    trimmed.to_owned(),
+                )
+            }
+        }
+        None => (parsed_shell.clone(), Vec::new(), parsed_shell),
+    };
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
 
     let pty = match ServerPty::spawn(
-        &shell,
-        &[] as &[&str],
+        &spawn_prog,
+        &spawn_args,
         [
             ("TERM", term.as_str()),
             ("NSH_SESSION", "1"),
@@ -1432,6 +1956,7 @@ async fn emit_flood_action(
 async fn handle_exec_channel(
     channel_id: u64,
     target: String,
+    policy: Option<PeerAuthPolicy>,
     mut rx: mpsc::Receiver<Frame>,
     transport: SessionTransport,
     shared: Arc<SharedServerState>,
@@ -1460,6 +1985,63 @@ async fn handle_exec_channel(
         c.arg("-c").arg(&target);
         (c, vec!["/bin/sh".into(), "-c".into(), target.clone()])
     };
+
+    if shared.multi_user
+        && let Some(username) = policy
+            .as_ref()
+            .and_then(|p| p.authenticated_user.as_deref())
+    {
+        let user_info = match crate::auth::lookup_os_user(username) {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = transport
+                    .send_frame(Frame::ErrorFrame {
+                        code: 403,
+                        message: format!("multi-user OS lookup failed for '{username}': {err}"),
+                    })
+                    .await;
+                let _ = transport
+                    .send_frame(Frame::ChannelClose {
+                        channel_id,
+                        exit_code: Some(1),
+                        reason: "multi-user lookup failed".into(),
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            let my_uid = nix::unistd::geteuid();
+            if my_uid.is_root() {
+                cmd.uid(user_info.uid).gid(user_info.gid);
+            } else if user_info.uid != my_uid.as_raw() {
+                let _ = transport
+                    .send_frame(Frame::ErrorFrame {
+                        code: 403,
+                        message: "multi-user UID switch requires root privileges".into(),
+                    })
+                    .await;
+                let _ = transport
+                    .send_frame(Frame::ChannelClose {
+                        channel_id,
+                        exit_code: Some(1),
+                        reason: "multi-user UID switch requires root privileges".into(),
+                    })
+                    .await;
+                return;
+            }
+        }
+
+        cmd.env("HOME", &user_info.home_dir)
+            .env("USER", &user_info.username)
+            .env("LOGNAME", &user_info.username)
+            .env("SHELL", &user_info.shell);
+        if user_info.home_dir.is_dir() {
+            cmd.current_dir(&user_info.home_dir);
+        }
+    }
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1611,6 +2193,7 @@ async fn handle_exec_channel(
 
 async fn handle_exec_rpc_channel(
     channel_id: u64,
+    policy: Option<PeerAuthPolicy>,
     mut rx: mpsc::Receiver<Frame>,
     transport: SessionTransport,
     shared: Arc<SharedServerState>,
@@ -1655,7 +2238,10 @@ async fn handle_exec_rpc_channel(
     );
 
     let response = match req {
-        AgentRpcRequest::Exec(exec_req) => {
+        AgentRpcRequest::Exec(mut exec_req) => {
+            if let Some(forced) = policy.as_ref().and_then(|p| p.forced_command.as_ref()) {
+                exec_req.argv = vec!["/bin/sh".into(), "-c".into(), forced.clone()];
+            }
             let argv_copy = exec_req.argv.clone();
             let cwd_copy = exec_req.cwd.clone().unwrap_or_else(|| ".".into());
             match backend.exec(exec_req).await {
@@ -1733,14 +2319,75 @@ async fn handle_exec_rpc_channel(
                     cols: entry.cols.load(Ordering::Relaxed) as u16,
                     fg_is_shell: entry.fg_is_shell.load(Ordering::Relaxed),
                     started_at_unix: entry.started_at_unix,
+                    name: None,
+                    state: None,
+                    persistent: false,
                 });
             }
+            drop(reg);
+
+            let persistent_list = shared.persistent_ptys.list().await;
+            for p in persistent_list {
+                list.push(SessionSummary {
+                    session_id: p.id,
+                    channel_id: 0,
+                    kind: "pty".into(),
+                    target: p.target,
+                    cwd: p.cwd,
+                    rows: p.rows,
+                    cols: p.cols,
+                    fg_is_shell: p.fg_is_shell,
+                    started_at_unix: p.started_at_unix,
+                    name: p.name,
+                    state: Some(p.state),
+                    persistent: true,
+                });
+            }
+
             list.sort_by(|a, b| {
                 a.session_id
                     .cmp(&b.session_id)
                     .then_with(|| a.channel_id.cmp(&b.channel_id))
             });
             AgentRpcResponse::ListSessions(list)
+        }
+        AgentRpcRequest::DirList(dir_req) => match crate::dir_sync::handle_dir_list(dir_req).await {
+            Ok(res) => AgentRpcResponse::DirList(res),
+            Err(e) => AgentRpcResponse::Error(RpcErrorPayload::from_agent_error(
+                &AgentError::Backend(e.to_string()),
+            )),
+        },
+        AgentRpcRequest::DirApplyBundle(bundle_req) => {
+            match crate::dir_sync::handle_dir_apply_bundle(bundle_req).await {
+                Ok(res) => AgentRpcResponse::DirApplyBundle(res),
+                Err(e) => AgentRpcResponse::Error(RpcErrorPayload::from_agent_error(
+                    &AgentError::Backend(e.to_string()),
+                )),
+            }
+        }
+        AgentRpcRequest::DirFetchBundle(fetch_req) => {
+            match crate::dir_sync::handle_dir_fetch_bundle(fetch_req).await {
+                Ok(res) => AgentRpcResponse::DirFetchBundle(res),
+                Err(e) => AgentRpcResponse::Error(RpcErrorPayload::from_agent_error(
+                    &AgentError::Backend(e.to_string()),
+                )),
+            }
+        }
+        AgentRpcRequest::DirDelete(del_req) => {
+            match crate::dir_sync::handle_dir_delete(del_req).await {
+                Ok(res) => AgentRpcResponse::DirDelete(res),
+                Err(e) => AgentRpcResponse::Error(RpcErrorPayload::from_agent_error(
+                    &AgentError::Backend(e.to_string()),
+                )),
+            }
+        }
+        AgentRpcRequest::KillSession { id_or_name } => {
+            match shared.persistent_ptys.kill(&id_or_name).await {
+                Ok(killed) => AgentRpcResponse::KillSession { killed },
+                Err(e) => AgentRpcResponse::Error(RpcErrorPayload::from_agent_error(
+                    &AgentError::Backend(e.to_string()),
+                )),
+            }
         }
     };
 
@@ -1812,6 +2459,39 @@ async fn build_live_session_snapshot(
             last_exit_code: obs.last_exit_code(),
             captured_at_unix: now_unix_secs(),
         });
+    }
+
+    // Fall back to persistent PTY sessions when no ephemeral PTY matches.
+    let persist_key = req.session_id.as_deref().unwrap_or("");
+    match shared
+        .persistent_ptys
+        .snapshot(persist_key, req.max_lines.unwrap_or(0))
+        .await
+    {
+        Ok(Some((viewport, cwd, fg_is_shell, rows, cols))) => {
+            let resolved_sid = req
+                .session_id
+                .clone()
+                .unwrap_or_else(|| current_sid_hex.to_owned());
+            return Ok(SessionSnapshotResp {
+                session_id: resolved_sid,
+                viewport,
+                rows,
+                cols,
+                cursor_row: 0,
+                cursor_col: 0,
+                cwd,
+                osc133_zone: crate::agent::exec_rpc::Osc133Zone::Unknown,
+                foreground_process: None,
+                foreground_running: !fg_is_shell,
+                last_exit_code: None,
+                captured_at_unix: now_unix_secs(),
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return Err(AgentError::Backend(err.to_string()));
+        }
     }
 
     if let Some(target_id) = req.session_id {
@@ -2134,9 +2814,281 @@ async fn handle_unix_forward_channel(
         .await;
 }
 
+fn current_os_username() -> Option<String> {
+    #[cfg(unix)]
+    {
+        if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            && !user.name.is_empty()
+        {
+            return Some(user.name);
+        }
+    }
+    std::env::var("USER").ok().filter(|u| !u.is_empty())
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use nsh_transport::{AgileConfig, AgileSessionClient};
+
+    use super::*;
+    use crate::dir_sync::{DirSyncOptions, sync_dir_download, sync_dir_upload};
+    use crate::rpc_wire::{ClientSessionMux, RemoteAgentBackend};
+
+    static SERVER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = SERVER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-server-test-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn localhost_ephemeral() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+    }
+
+    #[test]
+    fn session_summary_json_backwards_compat() {
+        let legacy_json = r#"{
+            "session_id": "abc123",
+            "channel_id": 7,
+            "kind": "pty",
+            "target": "/bin/sh",
+            "rows": 24,
+            "cols": 80,
+            "fg_is_shell": true,
+            "started_at_unix": 1700000000
+        }"#;
+        let parsed: SessionSummary =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize");
+        assert_eq!(parsed.session_id, "abc123");
+        assert_eq!(parsed.name, None);
+        assert_eq!(parsed.state, None);
+        assert!(!parsed.persistent);
+
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("\"name\""));
+        assert!(!reserialized.contains("\"state\""));
+    }
+
+    #[tokio::test]
+    async fn persistent_pty_create_detach_reattach_list_snapshot_and_kill_live() {
+        let dir = temp_dir("persist-live");
+        let cfg = NshdConfig {
+            quic_listen: localhost_ephemeral(),
+            h2_listen: localhost_ephemeral(),
+            identity_dir: dir.join("identity"),
+            audit_log: None,
+            stdio_mode: false,
+            session_ttl_secs: 600,
+        };
+        let handle = NshdHandle::start(cfg).await.expect("start nshd");
+
+        let cli_cfg = AgileConfig::new(
+            handle.quic_addr,
+            handle.h2_addr,
+            "localhost",
+            Some(handle.fingerprint.clone()),
+        );
+        let mux1 = ClientSessionMux::new(
+            AgileSessionClient::connect(cli_cfg.clone())
+                .await
+                .expect("connect mux1"),
+        );
+
+        // 1. Open named persistent PTY and send a marker command.
+        let (ch1, mut rx1) = mux1
+            .open_channel(
+                ChannelKind::Pty,
+                QosTier::Tier1InteractivePty,
+                "__persist__:work:/bin/sh",
+            )
+            .await
+            .expect("open persistent PTY");
+
+        mux1.send_channel_data(ch1, Bytes::from_static(b"echo PERSIST_WAVE2A_MARKER\n"))
+            .await
+            .expect("send command");
+
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !seen.contains("PERSIST_WAVE2A_MARKER") {
+            let frame = tokio::time::timeout_at(deadline, rx1.recv())
+                .await
+                .expect("timeout waiting for persistent PTY output")
+                .expect("persistent PTY channel closed unexpectedly");
+            if let Frame::ChannelData { data, .. } = frame {
+                seen.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+
+        // 2. Detach cleanly without killing the background PTY.
+        mux1.send_frame(Frame::ChannelClose {
+            channel_id: ch1,
+            exit_code: Some(0),
+            reason: "detach".into(),
+        })
+        .await
+        .expect("send detach");
+        mux1.close().await;
+
+        // 3. Reconnect with a brand-new session: ListSessions must show detached persistent PTY.
+        let mux2 = ClientSessionMux::new(
+            AgileSessionClient::connect(cli_cfg)
+                .await
+                .expect("connect mux2"),
+        );
+        let backend = RemoteAgentBackend::new(Arc::clone(&mux2), "localhost");
+
+        let mut detached_ok = false;
+        let list_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < list_deadline {
+            let sessions = backend.list_sessions().await.expect("list_sessions");
+            if let Some(s) = sessions.iter().find(|s| s.name.as_deref() == Some("work"))
+                && s.persistent
+                && s.state.as_deref() == Some("detached")
+            {
+                detached_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(detached_ok, "expected detached persistent session 'work'");
+
+        // 4. SessionSnapshot must fall back to persistent PTYs cleanly.
+        let snap = backend
+            .session_snapshot(SessionSnapshotReq {
+                session_id: Some("work".into()),
+                max_lines: Some(50),
+            })
+            .await
+            .expect("snapshot persistent session");
+        assert!(
+            snap.viewport.contains("PERSIST_WAVE2A_MARKER"),
+            "snapshot viewport missing marker: {:?}",
+            snap.viewport
+        );
+
+        // 5. Reattach via __attach__:work and verify scrollback replay contains our marker.
+        let (ch2, mut rx2) = mux2
+            .open_channel(
+                ChannelKind::Pty,
+                QosTier::Tier1InteractivePty,
+                "__attach__:work",
+            )
+            .await
+            .expect("reattach persistent PTY");
+        let mut replayed = String::new();
+        let replay_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !replayed.contains("PERSIST_WAVE2A_MARKER") {
+            let frame = tokio::time::timeout_at(replay_deadline, rx2.recv())
+                .await
+                .expect("timeout waiting for reattach replay")
+                .expect("reattach channel closed");
+            if let Frame::ChannelData { data, .. } = frame {
+                replayed.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        mux2.send_frame(Frame::ChannelClose {
+            channel_id: ch2,
+            exit_code: Some(0),
+            reason: "detach".into(),
+        })
+        .await
+        .ok();
+
+        // 6. KillSession RPC terminates the persistent PTY cleanly.
+        assert!(mux2.kill_session("work").await.expect("kill_session"));
+        assert!(!mux2.kill_session("work").await.expect("second kill returns false"));
+        let remaining = backend.list_sessions().await.expect("list after kill");
+        assert!(remaining.iter().all(|s| s.name.as_deref() != Some("work")));
+
+        mux2.close().await;
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dir_sync_upload_and_download_over_live_nshd() {
+        let dir = temp_dir("dir-sync-live");
+        let src = dir.join("src");
+        let remote = dir.join("remote");
+        let dst = dir.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+
+        fs::write(src.join("small.txt"), b"hello wave 2a tiny file").unwrap();
+        fs::write(src.join("nested").join("cfg.toml"), b"port = 4433\n").unwrap();
+        // Large file >= 64 KiB exercises FileSync large-file transfer via ClientSessionMux.
+        let large_data: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(src.join("large.bin"), &large_data).unwrap();
+
+        let cfg = NshdConfig {
+            quic_listen: localhost_ephemeral(),
+            h2_listen: localhost_ephemeral(),
+            identity_dir: dir.join("identity"),
+            audit_log: None,
+            stdio_mode: false,
+            session_ttl_secs: 600,
+        };
+        let handle = NshdHandle::start(cfg).await.expect("start nshd");
+
+        let cli_cfg = AgileConfig::new(
+            handle.quic_addr,
+            handle.h2_addr,
+            "localhost",
+            Some(handle.fingerprint.clone()),
+        );
+        let mux = ClientSessionMux::new(
+            AgileSessionClient::connect(cli_cfg)
+                .await
+                .expect("connect mux"),
+        );
+
+        let opts = DirSyncOptions::default();
+        let up_stats = sync_dir_upload(
+            Arc::clone(&mux),
+            &src,
+            remote.to_str().unwrap(),
+            &opts,
+        )
+        .await
+        .expect("live dir_sync upload");
+        assert_eq!(up_stats.files_transferred, 3);
+        assert_eq!(
+            fs::read(remote.join("small.txt")).unwrap(),
+            b"hello wave 2a tiny file"
+        );
+        assert_eq!(fs::read(remote.join("large.bin")).unwrap(), large_data);
+
+        let down_stats = sync_dir_download(
+            mux.into_dir_sync_client(),
+            remote.to_str().unwrap(),
+            &dst,
+            &opts,
+        )
+        .await
+        .expect("live dir_sync download via MuxDirSyncClient");
+        assert_eq!(down_stats.files_transferred, 3);
+        assert_eq!(
+            fs::read(dst.join("nested").join("cfg.toml")).unwrap(),
+            b"port = 4433\n"
+        );
+        assert_eq!(fs::read(dst.join("large.bin")).unwrap(), large_data);
+
+        mux.close().await;
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

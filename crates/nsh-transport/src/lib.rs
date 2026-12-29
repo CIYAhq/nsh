@@ -16,7 +16,8 @@ pub mod quic;
 pub mod stdio;
 
 pub use agile::{
-    AgileConfig, AgileServer, AgileServerSession, AgileSessionClient, AgileStats, SessionAuthHook,
+    AgileConfig, AgileServer, AgileServerSession, AgileSessionClient, AgileStats,
+    PeerSessionAuthHook, SessionAuthHook,
 };
 pub use bulk::{
     AcceptedBulkStream, BULK_STREAM_HEADER_LEN, BULK_STREAM_PRIORITY, BULK_TCP_ALPN,

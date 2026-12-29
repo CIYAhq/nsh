@@ -2,25 +2,29 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_cli::agent::policy::AgentPolicy;
-use nsh_cli::auto_connect::{AutoConnectOutcome, connect_smart, install_remote_server};
+use nsh_cli::auto_connect::{
+    SmartConnectOutcome, SmartConnection, connect_smart_with_guard, install_remote_server,
+};
+use nsh_cli::client::{
+    BulkTransportPreference, DirSyncOptions, DirSyncStats, FileCopyOptions, FileCopyReport,
+    TargetOverrides, TargetSpec, format_attach_pty_target, format_persist_pty_target,
+    run_dir_copy, run_doctor, run_exec, run_file_copy_with_options, run_interactive_pty,
+    run_kill_session, run_mcp_server, run_pq_rekey, split_cp_endpoint, start_local_forwards,
+};
+use nsh_cli::completions::{generate_completions, parse_shell_kind};
+use nsh_cli::proxy_jump::run_stdio_forward;
+use nsh_cli::rpc_wire::RemoteAgentBackend;
 use nsh_cli::updater::{
     DEFAULT_FLEET_CONCURRENCY, InstallOutcome, LocalUpdateOpts, ManagedServer, RemoteUpdateOpts,
     load_fleet_servers, load_managed_servers, short_hash, update_fleet, update_local,
 };
-use nsh_cli::client::{
-    BulkTransportPreference, FileCopyOptions, TargetOverrides, TargetSpec, run_doctor, run_exec,
-    run_file_copy_with_options, run_interactive_pty, run_mcp_server, run_pq_rekey,
-    split_cp_endpoint, start_local_forwards,
-};
-use nsh_cli::rpc_wire::{ClientSessionMux, RemoteAgentBackend};
 use nsh_crypto::{CapabilityScope, DEFAULT_DELEGATION_TTL_SECS, DelegationToken, HostIdentity};
 use nsh_transfer::bootstrap::{BootstrapSpec, build_legacy_ssh_fallback_cmd, should_bootstrap};
 use nsh_transfer::delta::ChunkProfile;
@@ -54,6 +58,10 @@ struct ConnOpts {
     /// Alternate OpenSSH configuration file (OpenSSH `-F` compatible).
     #[arg(short = 'F', long = "config")]
     ssh_config: Option<PathBuf>,
+
+    /// ProxyJump host chain (OpenSSH `-J user@jump1,user@jump2` compatible).
+    #[arg(short = 'J', long = "proxy-jump")]
+    proxy_jump: Option<String>,
 }
 
 impl ConnOpts {
@@ -66,6 +74,55 @@ impl ConnOpts {
             pinned_fp: self.fingerprint.clone(),
             ssh_config_path: self.ssh_config.clone(),
             identity_files: Vec::new(),
+            proxy_jump: self.proxy_jump.clone(),
+        }
+    }
+}
+
+/// Shared connection override options for `nsh cp` (uses OpenSSH `scp`-compatible `-P`
+/// for `--port` so `-p` is reserved for `--preserve`).
+#[derive(Debug, Clone, Args)]
+struct CpConnOpts {
+    /// Explicit QUIC (UDP) endpoint (`host:port`).
+    #[arg(long)]
+    quic: Option<String>,
+
+    /// Explicit HTTP/2 Extended CONNECT (TCP) endpoint (`host:port`).
+    #[arg(long)]
+    h2: Option<String>,
+
+    /// Pin expected server BLAKE3 certificate fingerprint (`nsh-fp:...`).
+    #[arg(long)]
+    fingerprint: Option<String>,
+
+    /// Remote port (OpenSSH `scp -P` compatible).
+    #[arg(short = 'P', long = "port")]
+    port: Option<u16>,
+
+    /// Remote login username (OpenSSH `-l` compatible).
+    #[arg(short = 'l', long = "login")]
+    user: Option<String>,
+
+    /// Alternate OpenSSH configuration file (OpenSSH `-F` compatible).
+    #[arg(short = 'F', long = "config")]
+    ssh_config: Option<PathBuf>,
+
+    /// ProxyJump host chain (OpenSSH `-J user@jump1,user@jump2` compatible).
+    #[arg(short = 'J', long = "proxy-jump")]
+    proxy_jump: Option<String>,
+}
+
+impl CpConnOpts {
+    fn to_overrides(&self) -> TargetOverrides {
+        TargetOverrides {
+            quic_addr: self.quic.clone(),
+            h2_addr: self.h2.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            pinned_fp: self.fingerprint.clone(),
+            ssh_config_path: self.ssh_config.clone(),
+            identity_files: Vec::new(),
+            proxy_jump: self.proxy_jump.clone(),
         }
     }
 }
@@ -151,10 +208,22 @@ enum NshSubcommand {
         cmd: Vec<String>,
     },
 
-    /// FastCDC + BLAKE3 resumable delta file copy (`nsh cp <src> <dst>`).
+    /// FastCDC + BLAKE3 resumable delta file and recursive directory copy (`nsh cp [opts] <src...> <dst>`).
     Cp {
         #[command(flatten)]
-        conn: ConnOpts,
+        conn: CpConnOpts,
+        /// Recursively synchronize directories (`-r` / `-R` / `--recursive`).
+        #[arg(short = 'r', short_alias = 'R', long = "recursive")]
+        recursive: bool,
+        /// Preserve POSIX file permissions and modification timestamps (`-p` / `--preserve`).
+        #[arg(short = 'p', long = "preserve")]
+        preserve: bool,
+        /// Delete extraneous files/directories in destination not present in source (`-r`).
+        #[arg(long)]
+        delete: bool,
+        /// Exclude files/directories matching glob pattern (repeatable, e.g. `--exclude target`).
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        excludes: Vec<String>,
         /// Use smaller 32 KiB average FastCDC chunks (faster dedup for small files).
         #[arg(long)]
         small_chunks: bool,
@@ -173,10 +242,38 @@ enum NshSubcommand {
         /// Parallel bulk stripe count (`1..=8`; falls back to `NSH_CP_STRIPES`).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=8))]
         stripes: Option<u16>,
-        /// Source path (local path or `target:/remote/path`).
-        src: String,
-        /// Destination path (local path or `target:/remote/path`).
-        dst: String,
+        /// Source path(s) followed by destination path (local paths or `target:/remote/path`).
+        #[arg(required = true, num_args = 2..)]
+        paths: Vec<String>,
+    },
+
+    /// Attach to an existing persistent remote PTY session (`~d` to detach).
+    Attach {
+        #[command(flatten)]
+        conn: ConnOpts,
+        /// Target host (`[user@]host[:quic_port[,h2_port]]` or ~/.ssh/config alias).
+        target: String,
+        /// Optional session ID, name, or unique ID prefix (defaults to most recently detached).
+        session: Option<String>,
+    },
+
+    /// Terminate a persistent remote PTY session by ID, name, or unique ID prefix.
+    KillSession {
+        #[command(flatten)]
+        conn: ConnOpts,
+        /// Emit result as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Target host.
+        target: String,
+        /// Persistent session ID, name, or unique ID prefix.
+        session: String,
+    },
+
+    /// Generate standalone shell completion scripts (`bash`, `zsh`, or `fish`).
+    Completions {
+        /// Target shell (`bash`, `zsh`, or `fish`).
+        shell: String,
     },
 
     /// Inspect live PQ cipher suite, carrier status, RTT, server telemetry, and terminal capabilities.
@@ -369,6 +466,18 @@ struct DirectConnectArgs {
     #[arg(short = 'q')]
     quiet: bool,
 
+    /// Forward stdin and stdout to `host:port` over the target (OpenSSH `-W host:port`).
+    #[arg(short = 'W')]
+    stdio_forward: Option<String>,
+
+    /// Create or attach to a persistent detachable remote PTY session (`~d` to detach).
+    #[arg(long)]
+    persist: bool,
+
+    /// Named persistent session (implies `--persist`; OpenSSH `-S` compatible).
+    #[arg(short = 'S', long = "session")]
+    session: Option<String>,
+
     /// Emit NDJSON StreamEvents when executing a command.
     #[arg(long)]
     json: bool,
@@ -384,6 +493,8 @@ struct DirectConnectArgs {
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "exec",
     "cp",
+    "attach",
+    "kill-session",
     "doctor",
     "ls",
     "mcp",
@@ -392,6 +503,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "bootstrap",
     "install-server",
     "update",
+    "completions",
     "help",
 ];
 
@@ -409,7 +521,7 @@ fn main() -> ExitCode {
         let _ = SubcommandCli::try_parse_from(&raw_args).map_err(|e| e.print());
         eprintln!(
             "\nDirect OpenSSH-compatible mode:\n  \
-             nsh [-p PORT] [-l USER] [-i KEY] [-L FWD] [-D SOCKS] [-F CFG] [--quic ADDR] [--h2 ADDR] <target> [cmd...]"
+             nsh [-p PORT] [-l USER] [-i KEY] [-J JUMP] [-W HOST:PORT] [--persist] [-S NAME] [-L FWD] [-D SOCKS] [-F CFG] [--quic ADDR] [--h2 ADDR] <target> [cmd...]"
         );
         return ExitCode::SUCCESS;
     }
@@ -428,12 +540,24 @@ fn main() -> ExitCode {
 
     if is_subcommand {
         let parsed = SubcommandCli::parse_from(&raw_args);
-        // `token` and `bootstrap` preview can run synchronously without needing Tokio unless executing.
+        // `token` and `completions` run synchronously without needing Tokio (sub-5ms).
         if let NshSubcommand::Token { action } = parsed.command {
             return match handle_token(action) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("nsh token: {e:#}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        if let NshSubcommand::Completions { shell } = parsed.command {
+            return match parse_shell_kind(&shell) {
+                Ok(kind) => {
+                    print!("{}", generate_completions(kind));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("nsh completions: {e:#}");
                     ExitCode::from(1)
                 }
             };
@@ -503,10 +627,10 @@ fn format_exec_target(cmd: &[String]) -> Result<String> {
     }
 }
 
-async fn connect_required(spec: &TargetSpec) -> Result<Arc<ClientSessionMux>> {
-    match connect_smart(spec, false).await? {
-        AutoConnectOutcome::Connected(mux) => Ok(mux),
-        AutoConnectOutcome::FallbackLegacySsh(reason) => {
+async fn connect_required(spec: &TargetSpec) -> Result<SmartConnection> {
+    match connect_smart_with_guard(spec, false).await? {
+        SmartConnectOutcome::Connected(conn) => Ok(*conn),
+        SmartConnectOutcome::FallbackLegacySsh(reason) => {
             bail!("could not establish NSH session to {}: {reason}", spec.host)
         }
     }
@@ -531,6 +655,14 @@ async fn run_legacy_ssh_fallback(args: &DirectConnectArgs) -> Result<i32> {
     if let Some(ref cfg) = args.conn.ssh_config {
         ssh_args.push("-F".into());
         ssh_args.push(cfg.to_string_lossy().into_owned());
+    }
+    if let Some(ref jump) = args.conn.proxy_jump {
+        ssh_args.push("-J".into());
+        ssh_args.push(jump.clone());
+    }
+    if let Some(ref stdio_w) = args.stdio_forward {
+        ssh_args.push("-W".into());
+        ssh_args.push(stdio_w.clone());
     }
     for id in &args.identity {
         ssh_args.push("-i".into());
@@ -583,9 +715,9 @@ async fn run_direct(args: DirectConnectArgs) -> Result<i32> {
     overrides.identity_files = args.identity.clone();
     let spec = TargetSpec::parse(&args.target, &overrides)?;
 
-    let mux = match connect_smart(&spec, true).await? {
-        AutoConnectOutcome::Connected(mux) => mux,
-        AutoConnectOutcome::FallbackLegacySsh(reason) => {
+    let conn = match connect_smart_with_guard(&spec, true).await? {
+        SmartConnectOutcome::Connected(conn) => *conn,
+        SmartConnectOutcome::FallbackLegacySsh(reason) => {
             if !args.quiet {
                 eprintln!("nsh: falling back to ssh ({reason})");
             }
@@ -593,68 +725,175 @@ async fn run_direct(args: DirectConnectArgs) -> Result<i32> {
         }
     };
 
-    // Parse and bind any -L / -R / -D port forwards.
-    let mut forward_specs = Vec::new();
-    for s in &args.local_forwards {
-        forward_specs.push(ForwardSpec::parse_local(s)?);
-    }
-    for s in &args.remote_forwards {
-        forward_specs.push(ForwardSpec::parse_remote(s)?);
-    }
-    for s in &args.dynamic_forwards {
-        forward_specs.push(ForwardSpec::parse_dynamic(s)?);
-    }
-    if let Some(ref cfg) = spec.ssh_config {
-        forward_specs.extend(cfg.local_forwards.iter().cloned());
-        forward_specs.extend(cfg.dynamic_forwards.iter().cloned());
-    }
-    let _forward_handles = if !forward_specs.is_empty() {
-        start_local_forwards(mux.clone(), &forward_specs).await?
-    } else {
-        Vec::new()
-    };
-
-    if args.no_command {
-        // Keep tunnel open until Ctrl-C.
-        let _ = tokio::signal::ctrl_c().await;
-        mux.close().await;
-        return Ok(0);
-    }
-
-    let code = if args.cmd.is_empty() || (args.force_tty && !args.disable_tty) {
-        let shell_override = if args.cmd.is_empty() {
-            None
-        } else {
-            Some(args.cmd.join(" "))
-        };
-        run_interactive_pty(mux.clone(), shell_override.as_deref()).await?
-    } else {
-        let cmd_target = format_exec_target(&args.cmd)?;
-        if stdin_is_background_tty() {
-            run_exec(
-                mux.clone(),
-                &cmd_target,
-                args.json,
-                tokio::io::empty(),
-                tokio::io::stdout(),
-                tokio::io::stderr(),
-            )
-            .await?
-        } else {
-            run_exec(
-                mux.clone(),
-                &cmd_target,
-                args.json,
-                tokio::io::stdin(),
-                tokio::io::stdout(),
-                tokio::io::stderr(),
-            )
-            .await?
+    let mux = conn.mux.clone();
+    let res: Result<i32> = async {
+        // `-W host:port` OpenSSH stdio forward mode (e.g. `ProxyCommand nsh -W %h:%p bastion`).
+        if let Some(ref target_hp) = args.stdio_forward {
+            run_stdio_forward(mux.clone(), target_hp, tokio::io::stdin(), tokio::io::stdout())
+                .await?;
+            return Ok(0);
         }
-    };
 
-    mux.close().await;
-    Ok(code)
+        // Parse and bind any -L / -R / -D port forwards.
+        let mut forward_specs = Vec::new();
+        for s in &args.local_forwards {
+            forward_specs.push(ForwardSpec::parse_local(s)?);
+        }
+        for s in &args.remote_forwards {
+            forward_specs.push(ForwardSpec::parse_remote(s)?);
+        }
+        for s in &args.dynamic_forwards {
+            forward_specs.push(ForwardSpec::parse_dynamic(s)?);
+        }
+        if let Some(ref cfg) = spec.ssh_config {
+            forward_specs.extend(cfg.local_forwards.iter().cloned());
+            forward_specs.extend(cfg.dynamic_forwards.iter().cloned());
+        }
+        let _forward_handles = if !forward_specs.is_empty() {
+            start_local_forwards(mux.clone(), &forward_specs).await?
+        } else {
+            Vec::new()
+        };
+
+        if args.no_command {
+            // Keep tunnel open until Ctrl-C.
+            let _ = tokio::signal::ctrl_c().await;
+            return Ok(0);
+        }
+
+        if args.persist || args.session.is_some() {
+            let cmd_opt = if args.cmd.is_empty() {
+                None
+            } else {
+                Some(args.cmd.join(" "))
+            };
+            let persist_target =
+                format_persist_pty_target(args.session.as_deref(), cmd_opt.as_deref());
+            return run_interactive_pty(mux.clone(), Some(&persist_target)).await;
+        }
+
+        if args.cmd.is_empty() || (args.force_tty && !args.disable_tty) {
+            let shell_override = if args.cmd.is_empty() {
+                None
+            } else {
+                Some(args.cmd.join(" "))
+            };
+            run_interactive_pty(mux.clone(), shell_override.as_deref()).await
+        } else {
+            let cmd_target = format_exec_target(&args.cmd)?;
+            if stdin_is_background_tty() {
+                run_exec(
+                    mux.clone(),
+                    &cmd_target,
+                    args.json,
+                    tokio::io::empty(),
+                    tokio::io::stdout(),
+                    tokio::io::stderr(),
+                )
+                .await
+            } else {
+                run_exec(
+                    mux.clone(),
+                    &cmd_target,
+                    args.json,
+                    tokio::io::stdin(),
+                    tokio::io::stdout(),
+                    tokio::io::stderr(),
+                )
+                .await
+            }
+        }
+    }
+    .await;
+
+    conn.close().await;
+    res
+}
+
+fn join_remote_path(base: &str, child_name: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.is_empty() {
+        format!("/{child_name}")
+    } else {
+        format!("{trimmed}/{child_name}")
+    }
+}
+
+fn print_file_copy_report(report: &FileCopyReport, stats: bool, verbose: bool) {
+    let t = &report.telemetry;
+    let elapsed = (t.total_ms / 1000.0).max(1e-6);
+    let transport_tag = if t.stripes > 0 {
+        format!("[{} x{}]", t.bulk_transport, t.stripes)
+    } else {
+        format!("[{}]", t.bulk_transport)
+    };
+    println!(
+        "transferred {} / {} bytes in {:.2}s ({:.1} MB/s {}; {} blocks sent, {} reused, {:.1}% wire savings)",
+        report.stats.bytes_transferred,
+        report.stats.total_bytes,
+        elapsed,
+        t.effective_mb_s,
+        transport_tag,
+        report.stats.chunks_sent,
+        report.stats.chunks_reused,
+        report.stats.savings_pct
+    );
+    if stats || verbose {
+        println!(
+            "telemetry: mode={} transport={} stripes={} wire={}B phases(hs={:.1}ms data={:.1}ms sync={:.1}ms total={:.1}ms) speed(eff={:.2}MB/s data={:.2}MB/s)",
+            t.sync_mode,
+            t.bulk_transport,
+            t.stripes,
+            t.wire_bytes,
+            t.handshake_ms,
+            t.data_ms,
+            t.finalize_sync_ms,
+            t.total_ms,
+            t.effective_mb_s,
+            t.data_mb_s,
+        );
+        if let Some(ref q) = t.quic {
+            println!(
+                "quic(conns={}): tx_ios={} tx_dgrams={} (batch={:.1}) rx_ios={} rx_dgrams={} (batch={:.1})",
+                q.quic_connections,
+                q.udp_tx_ios,
+                q.udp_tx_datagrams,
+                q.avg_tx_batch,
+                q.udp_rx_ios,
+                q.udp_rx_datagrams,
+                q.avg_rx_batch,
+            );
+            println!(
+                "path: sent_pkts={} lost_pkts={} ({:.2}%) cong_events={} cwnd={:.1}KiB rtt={:.1}ms min_rtt={:.1}ms mtu={}",
+                q.sent_packets,
+                q.lost_packets,
+                q.loss_pct,
+                q.congestion_events,
+                q.cwnd_bytes as f64 / 1024.0,
+                q.rtt_ms,
+                q.min_rtt_ms,
+                q.current_mtu,
+            );
+        }
+    }
+}
+
+fn print_dir_sync_stats(dir_stats: &DirSyncStats) {
+    let elapsed = (dir_stats.elapsed_ms as f64 / 1000.0).max(1e-6);
+    let mb_s = (dir_stats.total_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+    println!(
+        "synced {} files ({} skipped, {} tiny-bundled, {} dirs, {} symlinks, {} deleted) — {} bytes ({} wire bytes) in {:.2}s ({:.1} MB/s)",
+        dir_stats.files_transferred,
+        dir_stats.files_skipped,
+        dir_stats.tiny_bundled_files,
+        dir_stats.dirs_created,
+        dir_stats.symlinks_created,
+        dir_stats.files_deleted,
+        dir_stats.total_bytes,
+        dir_stats.wire_bytes,
+        elapsed,
+        mb_s,
+    );
 }
 
 async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
@@ -666,145 +905,311 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
             cmd,
         } => {
             let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
-            let mux = connect_required(&spec).await?;
+            let smart = connect_required(&spec).await?;
             let cmd_target = format_exec_target(&cmd)?;
-            let code = if stdin_is_background_tty() {
+            let res = if stdin_is_background_tty() {
                 run_exec(
-                    mux.clone(),
+                    smart.mux.clone(),
                     &cmd_target,
                     json,
                     tokio::io::empty(),
                     tokio::io::stdout(),
                     tokio::io::stderr(),
                 )
-                .await?
+                .await
             } else {
                 run_exec(
-                    mux.clone(),
+                    smart.mux.clone(),
                     &cmd_target,
                     json,
                     tokio::io::stdin(),
                     tokio::io::stdout(),
                     tokio::io::stderr(),
                 )
-                .await?
+                .await
             };
-            mux.close().await;
-            Ok(code)
+            smart.close().await;
+            res
         }
         NshSubcommand::Cp {
             conn,
+            recursive,
+            preserve,
+            delete,
+            excludes,
             small_chunks,
             json,
             stats,
             verbose,
             bulk_transport,
             stripes,
-            src,
-            dst,
+            paths,
         } => {
+            if paths.len() < 2 {
+                bail!("nsh cp requires at least one source and one destination");
+            }
             let profile = if small_chunks {
                 ChunkProfile::SMALL
             } else {
                 ChunkProfile::DEFAULT
             };
-            let opts = FileCopyOptions {
+            let copy_opts = FileCopyOptions {
                 profile,
                 bulk_transport: resolve_cp_bulk_transport(bulk_transport)?,
                 stripes: resolve_cp_stripes(stripes)?,
             };
-            let src_remote = split_cp_endpoint(&src);
-            let dst_remote = split_cp_endpoint(&dst);
-
-            let (target_str, local_path, remote_path, is_upload) = match (src_remote, dst_remote) {
-                (None, Some((tgt, rpath))) => (tgt, PathBuf::from(&src), rpath, true),
-                (Some((tgt, rpath)), None) => (tgt, PathBuf::from(&dst), rpath, false),
-                (Some(_), Some(_)) => {
-                    bail!("remote-to-remote copy is not supported; specify one local and one remote path")
-                }
-                (None, None) => {
-                    bail!("neither src nor dst is remote (use host:/path or host:port,h2port:/path)")
-                }
+            let dir_opts = DirSyncOptions {
+                preserve,
+                delete,
+                excludes,
+                follow_symlinks: false,
+                file_copy_opts: copy_opts,
+                ..Default::default()
             };
 
-            let spec = TargetSpec::parse(&target_str, &conn.to_overrides())?;
-            let mux = connect_required(&spec).await?;
-            let report = if is_upload {
-                run_file_copy_with_options(mux.clone(), &local_path, &remote_path, true, opts)
-                    .await?
-            } else {
-                run_file_copy_with_options(mux.clone(), &remote_path, &local_path, false, opts)
-                    .await?
-            };
-            mux.close().await;
+            let dst_raw = &paths[paths.len() - 1];
+            let srcs_raw = &paths[..paths.len() - 1];
+            let multi_src = srcs_raw.len() > 1;
+            let dst_remote = split_cp_endpoint(dst_raw);
 
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                let t = &report.telemetry;
-                let elapsed = (t.total_ms / 1000.0).max(1e-6);
-                let transport_tag = if t.stripes > 0 {
-                    format!("[{} x{}]", t.bulk_transport, t.stripes)
-                } else {
-                    format!("[{}]", t.bulk_transport)
-                };
-                println!(
-                    "transferred {} / {} bytes in {:.2}s ({:.1} MB/s {}; {} blocks sent, {} reused, {:.1}% wire savings)",
-                    report.stats.bytes_transferred,
-                    report.stats.total_bytes,
-                    elapsed,
-                    t.effective_mb_s,
-                    transport_tag,
-                    report.stats.chunks_sent,
-                    report.stats.chunks_reused,
-                    report.stats.savings_pct
-                );
-                if stats || verbose {
-                    println!(
-                        "telemetry: mode={} transport={} stripes={} wire={}B phases(hs={:.1}ms data={:.1}ms sync={:.1}ms total={:.1}ms) speed(eff={:.2}MB/s data={:.2}MB/s)",
-                        t.sync_mode,
-                        t.bulk_transport,
-                        t.stripes,
-                        t.wire_bytes,
-                        t.handshake_ms,
-                        t.data_ms,
-                        t.finalize_sync_ms,
-                        t.total_ms,
-                        t.effective_mb_s,
-                        t.data_mb_s,
-                    );
-                    if let Some(ref q) = t.quic {
-                        println!(
-                            "quic(conns={}): tx_ios={} tx_dgrams={} (batch={:.1}) rx_ios={} rx_dgrams={} (batch={:.1})",
-                            q.quic_connections,
-                            q.udp_tx_ios,
-                            q.udp_tx_datagrams,
-                            q.avg_tx_batch,
-                            q.udp_rx_ios,
-                            q.udp_rx_datagrams,
-                            q.avg_rx_batch,
-                        );
-                        println!(
-                            "path: sent_pkts={} lost_pkts={} ({:.2}%) cong_events={} cwnd={:.1}KiB rtt={:.1}ms min_rtt={:.1}ms mtu={}",
-                            q.sent_packets,
-                            q.lost_packets,
-                            q.loss_pct,
-                            q.congestion_events,
-                            q.cwnd_bytes as f64 / 1024.0,
-                            q.rtt_ms,
-                            q.min_rtt_ms,
-                            q.current_mtu,
+            let mut json_outputs: Vec<serde_json::Value> = Vec::with_capacity(srcs_raw.len());
+
+            if let Some((target_str, dst_remote_path)) = dst_remote {
+                // Upload: all sources must be local paths.
+                for src_raw in srcs_raw {
+                    if split_cp_endpoint(src_raw).is_some() {
+                        bail!(
+                            "remote-to-remote copy is not supported; specify local source(s) and one remote destination"
                         );
                     }
+                }
+
+                let dst_remote_raw = dst_remote_path.to_string_lossy().into_owned();
+                let dst_has_trailing_slash = dst_raw.ends_with('/');
+
+                let spec = TargetSpec::parse(&target_str, &conn.to_overrides())?;
+                let smart = connect_required(&spec).await?;
+                let mux = smart.mux.clone();
+
+                let op_res: Result<()> = async {
+                    for src_raw in srcs_raw {
+                        let local_src = PathBuf::from(src_raw);
+                        let is_local_dir = local_src.is_dir();
+
+                        let effective_remote = if multi_src || dst_has_trailing_slash {
+                            let base_name = local_src
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "cannot determine basename for local path '{}'",
+                                        local_src.display()
+                                    )
+                                })?;
+                            join_remote_path(&dst_remote_raw, base_name)
+                        } else {
+                            dst_remote_raw.clone()
+                        };
+
+                        if is_local_dir {
+                            let dir_stats = run_dir_copy(
+                                mux.clone(),
+                                &local_src,
+                                &effective_remote,
+                                true,
+                                &dir_opts,
+                            )
+                            .await?;
+                            if json {
+                                json_outputs.push(serde_json::to_value(&dir_stats)?);
+                            } else {
+                                print_dir_sync_stats(&dir_stats);
+                            }
+                        } else {
+                            let report = run_file_copy_with_options(
+                                mux.clone(),
+                                &local_src,
+                                Path::new(&effective_remote),
+                                true,
+                                copy_opts,
+                            )
+                            .await?;
+                            if json {
+                                json_outputs.push(serde_json::to_value(&report)?);
+                            } else {
+                                print_file_copy_report(&report, stats, verbose);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+
+                smart.close().await;
+                op_res?;
+            } else {
+                // Download: all sources must be remote (`target:/remote/path`).
+                let mut remote_srcs: Vec<(String, PathBuf)> = Vec::with_capacity(srcs_raw.len());
+                for src_raw in srcs_raw {
+                    let Some(parsed) = split_cp_endpoint(src_raw) else {
+                        bail!(
+                            "neither src nor dst is remote (use host:/path or host:port,h2port:/path)"
+                        );
+                    };
+                    remote_srcs.push(parsed);
+                }
+
+                let local_dst_root = PathBuf::from(dst_raw);
+                let dst_has_trailing_slash = dst_raw.ends_with('/');
+                if multi_src {
+                    std::fs::create_dir_all(&local_dst_root).with_context(|| {
+                        format!(
+                            "create local destination directory {}",
+                            local_dst_root.display()
+                        )
+                    })?;
+                }
+
+                // Reuse a single connection when consecutive sources share the same target.
+                let mut active_conn: Option<(String, SmartConnection)> = None;
+                let op_res: Result<()> = async {
+                    for (src_target, remote_path) in remote_srcs {
+                        let need_new = active_conn
+                            .as_ref()
+                            .is_none_or(|(prev_target, _)| prev_target != &src_target);
+                        if need_new {
+                            if let Some((_, old_conn)) = active_conn.take() {
+                                old_conn.close().await;
+                            }
+                            let spec = TargetSpec::parse(&src_target, &conn.to_overrides())?;
+                            let new_conn = connect_required(&spec).await?;
+                            active_conn = Some((src_target, new_conn));
+                        }
+                        let mux = active_conn
+                            .as_ref()
+                            .expect("active_conn initialized")
+                            .1
+                            .mux
+                            .clone();
+
+                        let join_basename = multi_src
+                            || dst_has_trailing_slash
+                            || (!recursive && local_dst_root.is_dir());
+                        let effective_local = if join_basename {
+                            let base_name = remote_path
+                                .file_name()
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "cannot determine basename for remote path '{}'",
+                                        remote_path.display()
+                                    )
+                                })?;
+                            local_dst_root.join(base_name)
+                        } else {
+                            local_dst_root.clone()
+                        };
+
+                        if recursive {
+                            let remote_str = remote_path.to_string_lossy();
+                            let dir_stats = run_dir_copy(
+                                mux,
+                                &effective_local,
+                                &remote_str,
+                                false,
+                                &dir_opts,
+                            )
+                            .await?;
+                            if json {
+                                json_outputs.push(serde_json::to_value(&dir_stats)?);
+                            } else {
+                                print_dir_sync_stats(&dir_stats);
+                            }
+                        } else {
+                            let report = run_file_copy_with_options(
+                                mux,
+                                &remote_path,
+                                &effective_local,
+                                false,
+                                copy_opts,
+                            )
+                            .await?;
+                            if json {
+                                json_outputs.push(serde_json::to_value(&report)?);
+                            } else {
+                                print_file_copy_report(&report, stats, verbose);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+
+                if let Some((_, last_conn)) = active_conn.take() {
+                    last_conn.close().await;
+                }
+                op_res?;
+            }
+
+            if json {
+                if json_outputs.len() == 1 {
+                    println!("{}", serde_json::to_string(&json_outputs[0])?);
+                } else {
+                    println!("{}", serde_json::to_string(&json_outputs)?);
                 }
             }
             Ok(0)
         }
+        NshSubcommand::Attach {
+            conn,
+            target,
+            session,
+        } => {
+            let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
+            let smart = connect_required(&spec).await?;
+            let attach_target = format_attach_pty_target(session.as_deref());
+            let res = run_interactive_pty(smart.mux.clone(), Some(&attach_target)).await;
+            smart.close().await;
+            res
+        }
+        NshSubcommand::KillSession {
+            conn,
+            json,
+            target,
+            session,
+        } => {
+            let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
+            let smart = connect_required(&spec).await?;
+            let res = run_kill_session(smart.mux.clone(), &session).await;
+            smart.close().await;
+            let killed = res?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "target": target,
+                        "session": session,
+                        "killed": killed,
+                    }))?
+                );
+            } else if killed {
+                println!("Killed persistent session '{session}' on {target}.");
+            } else {
+                eprintln!("nsh: no persistent session matching '{session}' on {target}.");
+            }
+            Ok(if killed { 0 } else { 1 })
+        }
+        NshSubcommand::Completions { shell } => {
+            let kind = parse_shell_kind(&shell)?;
+            print!("{}", generate_completions(kind));
+            Ok(0)
+        }
         NshSubcommand::Doctor { conn, json, target } => {
             let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
-            let mux = connect_required(&spec).await?;
-            let report = run_doctor(mux.clone(), &target).await?;
-            mux.close().await;
+            let smart = connect_required(&spec).await?;
+            let res = run_doctor(smart.mux.clone(), &target).await;
+            smart.close().await;
+            let report = res?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -815,10 +1220,11 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
         }
         NshSubcommand::Ls { conn, json, target } => {
             let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
-            let mux = connect_required(&spec).await?;
-            let backend = RemoteAgentBackend::new(mux.clone(), &target);
-            let sessions = backend.list_sessions().await?;
-            mux.close().await;
+            let smart = connect_required(&spec).await?;
+            let backend = RemoteAgentBackend::new(smart.mux.clone(), &target);
+            let res = backend.list_sessions().await;
+            smart.close().await;
+            let sessions = res?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&sessions)?);
@@ -826,18 +1232,18 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
                 println!("No active PTY sessions on {target}.");
             } else {
                 println!(
-                    "{:<16} {:<6} {:<8} {:<16} CWD",
-                    "SESSION", "CH", "SIZE", "TARGET"
+                    "{:<10} {:<16} {:<14} {:<9} {:<24} TARGET",
+                    "STATE", "NAME", "ID", "SIZE", "CWD"
                 );
                 for s in &sessions {
-                    let short_sid = &s.session_id[..s.session_id.len().min(12)];
+                    let state = s.state.as_deref().unwrap_or("live");
+                    let name = s.name.as_deref().unwrap_or("-");
+                    let short_id = &s.session_id[..s.session_id.len().min(12)];
+                    let size = format!("{}x{}", s.rows, s.cols);
+                    let cwd = s.cwd.as_deref().unwrap_or("-");
                     println!(
-                        "{:<16} {:<6} {:<8} {:<16} {}",
-                        short_sid,
-                        s.channel_id,
-                        format!("{}x{}", s.rows, s.cols),
-                        s.target,
-                        s.cwd.as_deref().unwrap_or("-")
+                        "{:<10} {:<16} {:<14} {:<9} {:<24} {}",
+                        state, name, short_id, size, cwd, s.target
                     );
                 }
             }
@@ -858,17 +1264,18 @@ async fn run_subcommand(cmd: NshSubcommand) -> Result<i32> {
                 None => default_mcp_policy(),
             };
             let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
-            let mux = connect_required(&spec).await?;
-            let res = run_mcp_server(mux.clone(), &target, agent_policy).await;
-            mux.close().await;
+            let smart = connect_required(&spec).await?;
+            let res = run_mcp_server(smart.mux.clone(), &target, agent_policy).await;
+            smart.close().await;
             res?;
             Ok(0)
         }
         NshSubcommand::Rekey { conn, target } => {
             let spec = TargetSpec::parse(&target, &conn.to_overrides())?;
-            let mux = connect_required(&spec).await?;
-            let new_epoch = run_pq_rekey(mux.clone()).await?;
-            mux.close().await;
+            let smart = connect_required(&spec).await?;
+            let res = run_pq_rekey(smart.mux.clone()).await;
+            smart.close().await;
+            let new_epoch = res?;
             println!(
                 "PQ-PCS ratchet complete (ML-KEM-768 + X25519): active epoch = {new_epoch}"
             );
@@ -1278,6 +1685,128 @@ fn print_local_install_outcome(name: &str, install_dir: &std::path::Path, outcom
                 path.display(),
                 short_hash(new_hash)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_proxy_jump_stdio_forward_persist_and_new_subcommands() {
+        use clap::CommandFactory;
+        SubcommandCli::command().debug_assert();
+        DirectConnectArgs::command().debug_assert();
+
+        // Direct mode: -J, -W, --persist, -S
+        let d1 = DirectConnectArgs::try_parse_from([
+            "nsh",
+            "-J",
+            "user@jump1,jump2:4434",
+            "--persist",
+            "-S",
+            "devbox",
+            "prod.internal",
+        ])
+        .expect("parse direct persist + -J");
+        assert_eq!(d1.conn.proxy_jump.as_deref(), Some("user@jump1,jump2:4434"));
+        assert!(d1.persist);
+        assert_eq!(d1.session.as_deref(), Some("devbox"));
+        assert_eq!(d1.target, "prod.internal");
+
+        let d2 = DirectConnectArgs::try_parse_from(["nsh", "-W", "10.0.0.5:4434", "bastion"])
+            .expect("parse direct -W");
+        assert_eq!(d2.stdio_forward.as_deref(), Some("10.0.0.5:4434"));
+        assert_eq!(d2.target, "bastion");
+
+        // Subcommands: attach, kill-session, completions, cp -r multi-source
+        let s_attach = SubcommandCli::try_parse_from([
+            "nsh",
+            "attach",
+            "-J",
+            "jump1",
+            "prod.internal",
+            "work",
+        ])
+        .expect("parse attach");
+        match s_attach.command {
+            NshSubcommand::Attach {
+                conn,
+                target,
+                session,
+            } => {
+                assert_eq!(conn.proxy_jump.as_deref(), Some("jump1"));
+                assert_eq!(target, "prod.internal");
+                assert_eq!(session.as_deref(), Some("work"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let s_kill = SubcommandCli::try_parse_from([
+            "nsh",
+            "kill-session",
+            "--json",
+            "prod.internal",
+            "work",
+        ])
+        .expect("parse kill-session");
+        match s_kill.command {
+            NshSubcommand::KillSession {
+                json,
+                target,
+                session,
+                ..
+            } => {
+                assert!(json);
+                assert_eq!(target, "prod.internal");
+                assert_eq!(session, "work");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let s_comp = SubcommandCli::try_parse_from(["nsh", "completions", "zsh"])
+            .expect("parse completions");
+        match s_comp.command {
+            NshSubcommand::Completions { shell } => assert_eq!(shell, "zsh"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let s_cp = SubcommandCli::try_parse_from([
+            "nsh",
+            "cp",
+            "-J",
+            "jump1",
+            "-r",
+            "-p",
+            "--delete",
+            "--exclude",
+            "target",
+            "--exclude",
+            "*.tmp",
+            "a.txt",
+            "b.txt",
+            "prod:/tmp/out",
+        ])
+        .expect("parse cp -r multi-source");
+        match s_cp.command {
+            NshSubcommand::Cp {
+                conn,
+                recursive,
+                preserve,
+                delete,
+                excludes,
+                paths,
+                ..
+            } => {
+                assert_eq!(conn.proxy_jump.as_deref(), Some("jump1"));
+                assert!(recursive);
+                assert!(preserve);
+                assert!(delete);
+                assert_eq!(excludes, vec!["target", "*.tmp"]);
+                assert_eq!(paths, vec!["a.txt", "b.txt", "prod:/tmp/out"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

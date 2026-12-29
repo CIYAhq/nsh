@@ -21,10 +21,16 @@ jobs:
         include:
           - os: ubuntu-latest
             asset_suffix: linux-x86_64
+            target: ""
           - os: ubuntu-24.04-arm
             asset_suffix: linux-aarch64
+            target: ""
           - os: macos-latest
             asset_suffix: macos-aarch64
+            target: ""
+          - os: macos-latest
+            asset_suffix: macos-x86_64
+            target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -32,17 +38,34 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Rust cross-compilation target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.asset_suffix }}
 
       - name: Build release binaries
-        run: cargo build --release --workspace
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --workspace --target "${{ matrix.target }}"
+          else
+            cargo build --release --workspace
+          fi
 
       - name: Stage release artifacts
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/nsh "dist/nsh-${{ matrix.asset_suffix }}"
-          cp target/release/nshd "dist/nshd-${{ matrix.asset_suffix }}"
+          if [ -n "${{ matrix.target }}" ]; then
+            BIN_DIR="target/${{ matrix.target }}/release"
+          else
+            BIN_DIR="target/release"
+          fi
+          cp "${BIN_DIR}/nsh" "dist/nsh-${{ matrix.asset_suffix }}"
+          cp "${BIN_DIR}/nshd" "dist/nshd-${{ matrix.asset_suffix }}"
           chmod +x "dist/nsh-${{ matrix.asset_suffix }}" "dist/nshd-${{ matrix.asset_suffix }}"
           ls -lh dist/
 
@@ -56,6 +79,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: all-artifacts
@@ -83,6 +108,18 @@ jobs:
           echo "---"
           cat BLAKE3SUMS
 
+      - name: Generate Homebrew formula (nsh.rb)
+        run: |
+          RELEASE_TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ -z "${RELEASE_TAG}" ]; then
+            RELEASE_TAG="v$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
+          fi
+          python3 scripts/update-homebrew-formula.py \
+            --version "${RELEASE_TAG}" \
+            --sha256sums all-artifacts/SHA256SUMS \
+            --output all-artifacts/nsh.rb
+          cat all-artifacts/nsh.rb
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -92,3 +129,4 @@ jobs:
             all-artifacts/nshd-*
             all-artifacts/SHA256SUMS
             all-artifacts/BLAKE3SUMS
+            all-artifacts/nsh.rb

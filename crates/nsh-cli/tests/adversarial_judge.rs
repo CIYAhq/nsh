@@ -1,29 +1,44 @@
 //! Independent Adversarial Judge & Benchmark Suite for NSH.
 //!
-//! Tests all 11 Hard Targets with REAL sockets, REAL PTYs, REAL post-quantum crypto,
+//! Tests all 16 Hard Targets with REAL sockets, REAL PTYs, REAL post-quantum crypto,
 //! REAL hostile network impairments (800 ms RTT, 5% packet loss, UDP blackhole,
-//! 10 kbps UDP grayhole, NAT port rebind), and LIVE `target/release/nsh` + `target/release/nshd`
-//! binaries.
+//! 10 kbps UDP grayhole, NAT port rebind), enterprise SSH agent/certs/policy enforcement,
+//! persistent detachable PTYs, recursive directory sync, 2-hop ProxyJump, StrictModes +
+//! rate limiting, and LIVE `target/release/nsh` + `target/release/nshd` binaries.
 //!
 //! Run with:
 //!   cargo test --release -p nsh-cli --test adversarial_judge -- --nocapture --test-threads=1
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use bytes::Bytes;
 use nsh_cli::agent::ndjson::{StreamEvent, parse_ndjson_stream};
-use nsh_cli::client::{
-    connect_agile, run_file_copy, run_pq_rekey, run_pty_io, start_local_forwards,
+use nsh_cli::auth::{
+    UserCertSpec, build_ed25519_user_cert, build_keyauth2_challenge, check_strict_modes,
+    encode_term_with_ed25519_sig, encode_term_with_keyauth2, format_openssh_ed25519_pubkey,
+    parse_openssh_ed25519_private_key_with_passphrase, sign_session_auth,
 };
-use nsh_cli::rpc_wire::pty_state_frame_to_snapshot;
-use nsh_cli::server::{NshdConfig, NshdHandle};
+use nsh_cli::client::{
+    DirSyncOptions, PtyRunOptions, TargetOverrides, TargetSpec, connect_agile, connect_target,
+    format_attach_pty_target, format_persist_pty_target, run_dir_copy, run_doctor, run_exec,
+    run_file_copy, run_kill_session, run_pq_rekey, run_pty_io, run_pty_io_with_options,
+    start_local_forwards,
+};
+use nsh_cli::completions::{ShellKind, generate_completions};
+use nsh_cli::proxy_jump::{connect_via_jump_specs, run_stdio_forward};
+use nsh_cli::rpc_wire::{ClientSessionMux, RemoteAgentBackend, pty_state_frame_to_snapshot};
+use nsh_cli::server::{NshdAuthOptions, NshdConfig, NshdHandle};
+use nsh_cli::ssh_agent::{AgentIdentity, SshAgentClient, mock_agent::MockSshAgent};
 use nsh_crypto::{
     AuditEntry, SUITE_DEFAULT_PQ, compute_carrier_binding_mac, generate_session_id, verify_chain,
 };
@@ -35,8 +50,8 @@ use nsh_transfer::delta::{
 };
 use nsh_transfer::forward::ForwardSpec;
 use nsh_transport::{
-    AgileConfig, CarrierKind, H2CapsuleClient, ImpairmentConfig, QuicClient, TcpImpairmentProxy,
-    UdpImpairmentProxy,
+    AgileConfig, AgileSessionClient, CarrierKind, H2CapsuleClient, ImpairmentConfig, QuicClient,
+    TcpImpairmentProxy, TransportError, UdpImpairmentProxy,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{self as rustls_aws_lc, kx_group};
@@ -2512,5 +2527,1115 @@ async fn target_11_drop_in_git_rsync_startup_and_footprint() {
 
     let dir = proc.dir.clone();
     proc.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Helpers for Wave 2C Enterprise & v1.0.0 Targets (12–16)
+// ============================================================================
+
+fn gen_ed25519_keypair() -> ([u8; 32], [u8; 32]) {
+    let mut seed = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut seed).expect("aws-lc-rs CSPRNG failed");
+    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid Ed25519 seed");
+    let mut pub_32 = [0u8; 32];
+    pub_32.copy_from_slice(kp.public_key().as_ref());
+    (seed, pub_32)
+}
+
+async fn connect_raw_with_term(
+    srv: &NshdHandle,
+    session_id: [u8; 16],
+    term: String,
+) -> Result<Arc<ClientSessionMux>, TransportError> {
+    let mut cfg = AgileConfig::new(
+        srv.quic_addr,
+        srv.h2_addr,
+        "localhost",
+        Some(srv.fingerprint.clone()),
+    );
+    cfg.term = term;
+    let client = AgileSessionClient::connect_with_session_id(cfg, session_id).await?;
+    Ok(ClientSessionMux::new(client))
+}
+
+async fn connect_with_ed25519_seed(
+    srv: &NshdHandle,
+    seed: &[u8; 32],
+    pub_32: &[u8; 32],
+) -> Result<Arc<ClientSessionMux>, TransportError> {
+    let sid = generate_session_id();
+    let sig = sign_session_auth(seed, &sid, &srv.fingerprint).expect("sign session auth");
+    let term = encode_term_with_ed25519_sig("xterm-256color", pub_32, &sig);
+    connect_raw_with_term(srv, sid, term).await
+}
+
+async fn connect_with_agent_identity(
+    srv: &NshdHandle,
+    agent_client: &SshAgentClient,
+    ident: &AgentIdentity,
+    user: Option<&str>,
+) -> Result<Arc<ClientSessionMux>, TransportError> {
+    let sid = generate_session_id();
+    let challenge = build_keyauth2_challenge(&sid, &srv.fingerprint);
+    let sig_blob = agent_client
+        .sign_for_key(ident, &challenge)
+        .expect("agent sign_for_key");
+    let term = encode_term_with_keyauth2("xterm-256color", user, &ident.key_blob, &sig_blob);
+    connect_raw_with_term(srv, sid, term).await
+}
+
+async fn exec_capture(mux: Arc<ClientSessionMux>, cmd: &str) -> (i32, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_exec(mux, cmd, false, tokio::io::empty(), &mut out, &mut err)
+        .await
+        .expect("run_exec");
+    (
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TreeEntrySnapshot {
+    File { blake3_hex: String, mode: u32 },
+    Symlink { target: PathBuf },
+}
+
+fn snapshot_tree(root: &Path, exclude_rel_prefixes: &[&str]) -> BTreeMap<String, TreeEntrySnapshot> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        exclude_rel_prefixes: &[&str],
+        out: &mut BTreeMap<String, TreeEntrySnapshot>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("strip prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if exclude_rel_prefixes
+                .iter()
+                .any(|p| rel == *p || rel.starts_with(&format!("{p}/")) || rel.ends_with(".tmp"))
+            {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).expect("symlink_metadata");
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).expect("read_link");
+                out.insert(rel, TreeEntrySnapshot::Symlink { target });
+            } else if meta.is_dir() {
+                walk(root, &path, exclude_rel_prefixes, out);
+            } else if meta.is_file() {
+                let data = std::fs::read(&path).expect("read file");
+                let blake3_hex = blake3::hash(&data).to_hex().to_string();
+                let mode = meta.mode() & 0o777;
+                out.insert(rel, TreeEntrySnapshot::File { blake3_hex, mode });
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, exclude_rel_prefixes, &mut out);
+    out
+}
+
+// ============================================================================
+// TARGET 12 — SSH Agent, Encrypted Keys, OpenSSH User Certs & Key Policy
+// ============================================================================
+
+#[tokio::test]
+async fn target_12_ssh_agent_encrypted_keys_certs_and_authorized_keys_policy() {
+    println!(
+        "\n=== TARGET 12: SSH Agent, Encrypted Keys, OpenSSH User Certs & authorized_keys Policy ==="
+    );
+    let dir = temp_dir("t12");
+
+    // 1. Spin up a real MockSshAgent Unix domain socket.
+    let agent = MockSshAgent::start().expect("start MockSshAgent");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+
+    // 2. Generate keys & certificates.
+    let (agent_seed, agent_pub) = gen_ed25519_keypair();
+    let _agent_blob = agent
+        .add_ed25519_key(agent_seed, "agent-ed25519@judge")
+        .expect("load agent key");
+
+    let (ca_seed, ca_pub) = gen_ed25519_keypair();
+
+    // Valid CA-signed OpenSSH user cert (principal: "alice").
+    let (cert_valid_seed, cert_valid_pub) = gen_ed25519_keypair();
+    let valid_spec = UserCertSpec::new(
+        "judge-valid-alice",
+        vec!["alice".to_owned()],
+        now.saturating_sub(60),
+        now + 3600,
+    );
+    let valid_cert_blob =
+        build_ed25519_user_cert(&cert_valid_pub, &ca_seed, &valid_spec).expect("mint valid cert");
+    agent
+        .add_ed25519_cert(cert_valid_seed, valid_cert_blob, "valid-cert-alice")
+        .expect("load valid cert into agent");
+
+    // Expired CA-signed OpenSSH user cert.
+    let (cert_exp_seed, cert_exp_pub) = gen_ed25519_keypair();
+    let exp_spec = UserCertSpec::new(
+        "judge-expired-alice",
+        vec!["alice".to_owned()],
+        1_500_000_000,
+        1_600_000_000,
+    );
+    let exp_cert_blob =
+        build_ed25519_user_cert(&cert_exp_pub, &ca_seed, &exp_spec).expect("mint expired cert");
+    agent
+        .add_ed25519_cert(cert_exp_seed, exp_cert_blob, "expired-cert-alice")
+        .expect("load expired cert into agent");
+
+    // Wrong-principal CA-signed OpenSSH user cert (principal: "mallory").
+    let (cert_mallory_seed, cert_mallory_pub) = gen_ed25519_keypair();
+    let mallory_spec = UserCertSpec::new(
+        "judge-mallory",
+        vec!["mallory".to_owned()],
+        now.saturating_sub(60),
+        now + 3600,
+    );
+    let mallory_cert_blob = build_ed25519_user_cert(&cert_mallory_pub, &ca_seed, &mallory_spec)
+        .expect("mint mallory cert");
+    agent
+        .add_ed25519_cert(cert_mallory_seed, mallory_cert_blob, "wrong-principal-mallory")
+        .expect("load mallory cert into agent");
+
+    // Policy-constrained direct keys.
+    let (restrict_seed, restrict_pub) = gen_ed25519_keypair();
+    let (forced_seed, forced_pub) = gen_ed25519_keypair();
+    let (from_seed, from_pub) = gen_ed25519_keypair();
+    let (expired_key_seed, expired_key_pub) = gen_ed25519_keypair();
+    let (bogus_opt_seed, bogus_opt_pub) = gen_ed25519_keypair();
+
+    // 3. Real passphrase-protected `openssh-key-v1` Ed25519 key via `ssh-keygen` (if on PATH).
+    let mut encrypted_key_pair: Option<([u8; 32], [u8; 32])> = None;
+    let enc_key_path = dir.join("id_ed25519_encrypted");
+    if let Ok(out) = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "nsh-judge-pass",
+            "-C",
+            "judge-encrypted",
+            "-f",
+        ])
+        .arg(&enc_key_path)
+        .output()
+        && out.status.success()
+    {
+        let pem = std::fs::read_to_string(&enc_key_path).expect("read encrypted openssh key");
+        assert!(
+            parse_openssh_ed25519_private_key_with_passphrase(&pem, None).is_err(),
+            "encrypted key without passphrase must fail"
+        );
+        assert!(
+            parse_openssh_ed25519_private_key_with_passphrase(&pem, Some("wrong-pass")).is_err(),
+            "encrypted key with wrong passphrase must fail cleanly"
+        );
+        let pair =
+            parse_openssh_ed25519_private_key_with_passphrase(&pem, Some("nsh-judge-pass"))
+                .expect("decrypt real ssh-keygen encrypted Ed25519 key");
+        encrypted_key_pair = Some(pair);
+        println!(
+            "[T12] Real ssh-keygen passphrase-protected openssh-key-v1: wrong pass rejected, right pass decrypted!"
+        );
+    }
+
+    // 4. Write authorized_keys with all entries and start live NshdHandle::start_with_auth.
+    let mut ak_lines = vec![
+        format_openssh_ed25519_pubkey(&agent_pub, "agent-ed25519@judge"),
+        format!("cert-authority {}", format_openssh_ed25519_pubkey(&ca_pub, "judge-ca")),
+        format!("restrict {}", format_openssh_ed25519_pubkey(&restrict_pub, "restrict-key")),
+        format!(
+            "command=\"printf 'FORCED_CMD_ONLY\\\\n'\" {}",
+            format_openssh_ed25519_pubkey(&forced_pub, "forced-cmd-key")
+        ),
+        format!(
+            "from=\"10.99.99.99\" {}",
+            format_openssh_ed25519_pubkey(&from_pub, "wrong-ip-key")
+        ),
+        format!(
+            "expiry-time=\"20200101\" {}",
+            format_openssh_ed25519_pubkey(&expired_key_pub, "expired-key")
+        ),
+        format!(
+            "bogus-opt=\"1\" {}",
+            format_openssh_ed25519_pubkey(&bogus_opt_pub, "bogus-opt-key")
+        ),
+    ];
+    if let Some((_, enc_pub)) = encrypted_key_pair {
+        ak_lines.push(format_openssh_ed25519_pubkey(&enc_pub, "encrypted-key"));
+    }
+    let ak_path = dir.join("authorized_keys");
+    std::fs::write(&ak_path, ak_lines.join("\n") + "\n").expect("write authorized_keys");
+
+    let srv_cfg = NshdConfig {
+        quic_listen: localhost_ephemeral(),
+        h2_listen: localhost_ephemeral(),
+        identity_dir: dir.join("identity"),
+        audit_log: Some(dir.join("audit.jsonl")),
+        stdio_mode: false,
+        session_ttl_secs: 600,
+    };
+    let srv = NshdHandle::start_with_auth(
+        srv_cfg,
+        NshdAuthOptions {
+            authorized_keys: Some(ak_path),
+            enforce_key_options: true,
+            rate_limit_max_failures: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start auth-enforced nshd");
+
+    let agent_client = SshAgentClient::connect(agent.socket_path()).expect("connect MockSshAgent");
+    let idents = agent_client.list_identities().expect("list agent identities");
+    let find_ident = |comment: &str| -> &AgentIdentity {
+        idents
+            .iter()
+            .find(|i| i.comment == comment)
+            .unwrap_or_else(|| panic!("missing agent identity '{comment}'"))
+    };
+
+    // 5a. Agent-signed Ed25519 key connects & runs `run_exec` cleanly!
+    let mux_agent = connect_with_agent_identity(&srv, &agent_client, find_ident("agent-ed25519@judge"), None)
+        .await
+        .expect("agent-signed Ed25519 login must succeed");
+    let (code, stdout, _) = exec_capture(Arc::clone(&mux_agent), "printf 'AGENT_EXEC_OK\\n'").await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "AGENT_EXEC_OK\n");
+    mux_agent.close().await;
+
+    // 5b. Valid CA-signed OpenSSH user certificate (user=alice) connects & runs `run_exec` cleanly!
+    let mux_cert = connect_with_agent_identity(
+        &srv,
+        &agent_client,
+        find_ident("valid-cert-alice"),
+        Some("alice"),
+    )
+    .await
+    .expect("valid CA-signed cert (user=alice) login must succeed");
+    let (code, stdout, _) = exec_capture(Arc::clone(&mux_cert), "printf 'CERT_ALICE_OK\\n'").await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "CERT_ALICE_OK\n");
+    mux_cert.close().await;
+
+    // 5c. Decrypted passphrase-protected Ed25519 key also logs in live over PQ QUIC/H2.
+    if let Some((enc_seed, enc_pub)) = encrypted_key_pair {
+        let mux_enc = connect_with_ed25519_seed(&srv, &enc_seed, &enc_pub)
+            .await
+            .expect("decrypted passphrase key login must succeed");
+        let (code, stdout, _) = exec_capture(Arc::clone(&mux_enc), "printf 'ENC_KEY_OK\\n'").await;
+        assert_eq!(code, 0);
+        assert_eq!(stdout, "ENC_KEY_OK\n");
+        mux_enc.close().await;
+    }
+
+    // 6. Negative auth cases — ALL MUST BE REFUSED WITH 401!
+    let assert_401 = |label: &str, res: Result<Arc<ClientSessionMux>, TransportError>| match res {
+        Err(TransportError::CarrierAttachRejected { code: 401, message }) => {
+            println!("[T12] Negative case '{label}' -> refused 401 ({message})");
+        }
+        Err(other) => panic!("expected 401 CarrierAttachRejected for '{label}', got: {other:?}"),
+        Ok(_) => panic!("security violation: '{label}' was unexpectedly accepted!"),
+    };
+
+    assert_401(
+        "direct-ca-private-key",
+        connect_with_ed25519_seed(&srv, &ca_seed, &ca_pub).await,
+    );
+    assert_401(
+        "expired-user-cert",
+        connect_with_agent_identity(
+            &srv,
+            &agent_client,
+            find_ident("expired-cert-alice"),
+            Some("alice"),
+        )
+        .await,
+    );
+    assert_401(
+        "wrong-principal-cert-user-bob",
+        connect_with_agent_identity(
+            &srv,
+            &agent_client,
+            find_ident("wrong-principal-mallory"),
+            Some("bob"),
+        )
+        .await,
+    );
+    assert_401(
+        "from-10.99.99.99",
+        connect_with_ed25519_seed(&srv, &from_seed, &from_pub).await,
+    );
+    assert_401(
+        "expiry-time-20200101",
+        connect_with_ed25519_seed(&srv, &expired_key_seed, &expired_key_pub).await,
+    );
+    assert_401(
+        "unknown-option-bogus-opt",
+        connect_with_ed25519_seed(&srv, &bogus_opt_seed, &bogus_opt_pub).await,
+    );
+
+    // 7. `restrict` key connects, can run_exec, AND gets 403 on ChannelKind::Pty & ChannelKind::TcpForward!
+    let mux_restrict = connect_with_ed25519_seed(&srv, &restrict_seed, &restrict_pub)
+        .await
+        .expect("restrict key login must succeed");
+    let (code, stdout, _) =
+        exec_capture(Arc::clone(&mux_restrict), "printf 'RESTRICT_EXEC_OK\\n'").await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "RESTRICT_EXEC_OK\n");
+
+    let (pty_ch, mut pty_rx) = mux_restrict
+        .open_channel(ChannelKind::Pty, QosTier::Tier1InteractivePty, "24x80")
+        .await
+        .expect("send Pty ChannelOpen");
+    let pty_frame = timeout(Duration::from_secs(3), pty_rx.recv())
+        .await
+        .expect("timeout waiting for 403 on Pty")
+        .expect("pty_rx closed");
+    assert!(
+        matches!(&pty_frame, Frame::ErrorFrame { code: 403, .. }),
+        "expected 403 ErrorFrame for restricted Pty, got: {pty_frame:?}"
+    );
+    mux_restrict.unregister_channel(pty_ch).await;
+
+    let (fwd_ch, mut fwd_rx) = mux_restrict
+        .open_channel(ChannelKind::TcpForward, QosTier::Tier3Forward, "127.0.0.1:9")
+        .await
+        .expect("send TcpForward ChannelOpen");
+    let fwd_frame = timeout(Duration::from_secs(3), fwd_rx.recv())
+        .await
+        .expect("timeout waiting for 403 on TcpForward")
+        .expect("fwd_rx closed");
+    assert!(
+        matches!(&fwd_frame, Frame::ErrorFrame { code: 403, .. }),
+        "expected 403 ErrorFrame for restricted TcpForward, got: {fwd_frame:?}"
+    );
+    mux_restrict.unregister_channel(fwd_ch).await;
+    mux_restrict.close().await;
+    println!("[T12] `restrict` key: exec=OK, Pty=403, TcpForward=403 -> PASS!");
+
+    // 8. `command="printf 'FORCED_CMD_ONLY\n'"` key overrides requested command completely!
+    let mux_forced = connect_with_ed25519_seed(&srv, &forced_seed, &forced_pub)
+        .await
+        .expect("forced-command key login must succeed");
+    let (code, stdout, _) =
+        exec_capture(Arc::clone(&mux_forced), "echo SHOULD_NOT_RUN").await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout, "FORCED_CMD_ONLY\n",
+        "forced command must completely replace requested command"
+    );
+    assert!(!stdout.contains("SHOULD_NOT_RUN"));
+    mux_forced.close().await;
+    println!(
+        "[T12] `command=\"...\"` forced command override: output={stdout:?} (requested cmd ignored) -> PASS!"
+    );
+
+    srv.shutdown();
+    drop(agent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// TARGET 13 — Persistent PTY Detach, Background Job, Reattach & Kill
+// ============================================================================
+
+#[tokio::test]
+async fn target_13_persistent_pty_detach_background_job_reattach_and_kill() {
+    println!("\n=== TARGET 13: Persistent PTY Detach, Background Job, Reattach & Kill ===");
+    let (srv, dir) = start_nshd_handle("t13").await;
+    let cli_cfg = AgileConfig::new(
+        srv.quic_addr,
+        srv.h2_addr,
+        "localhost",
+        Some(srv.fingerprint.clone()),
+    );
+
+    // 1. Client 1 connects, opens named persistent PTY `"judge-dev"`, runs with tilde escapes.
+    let mux1 = connect_agile(cli_cfg.clone()).await.expect("connect client 1");
+    let persist_target = format_persist_pty_target(Some("judge-dev"), None);
+    let (ch1, rx1) = mux1
+        .open_channel(
+            ChannelKind::Pty,
+            QosTier::Tier1InteractivePty,
+            persist_target,
+        )
+        .await
+        .expect("open persistent PTY judge-dev");
+
+    let (mut in1_w, in1_r) = tokio::io::duplex(4096);
+    let (out1_w, mut out1_r) = tokio::io::duplex(32 * 1024);
+
+    let mux1_pty = Arc::clone(&mux1);
+    let pty1_task = tokio::spawn(async move {
+        run_pty_io_with_options(
+            mux1_pty,
+            ch1,
+            rx1,
+            in1_r,
+            out1_w,
+            24,
+            80,
+            PtyRunOptions {
+                watch_sigwinch: false,
+                enable_tilde_escapes: true,
+            },
+        )
+        .await
+    });
+
+    // Wait for shell readiness before launching background job.
+    let mut out1_buf = Vec::new();
+    in1_w
+        .write_all(b"printf 'T13_%s_READY\\n' 'SHELL'\n")
+        .await
+        .expect("write readiness probe");
+    in1_w.flush().await.expect("flush readiness probe");
+    read_until_needle(&mut out1_r, &mut out1_buf, b"T13_SHELL_READY", Duration::from_secs(5))
+        .await
+        .expect("persistent PTY shell did not become ready");
+
+    // Launch delayed background job (split literal so shell echo never contains the marker!)
+    // then immediately detach with OpenSSH-style `\r~d`.
+    in1_w
+        .write_all(
+            b"(sleep 0.25; printf 'PERSIST_BG_%s_99\\n' 'ALIVE') & printf 'BG_%s_OK\\n' 'LAUNCHED'\n",
+        )
+        .await
+        .expect("launch background job");
+    in1_w.flush().await.expect("flush background job");
+    read_until_needle(&mut out1_r, &mut out1_buf, b"BG_LAUNCHED_OK", Duration::from_secs(5))
+        .await
+        .expect("background job launch ack");
+
+    in1_w.write_all(b"\r~d").await.expect("send ~d detach escape");
+    in1_w.flush().await.expect("flush ~d");
+
+    let detach_rc = timeout(Duration::from_secs(5), pty1_task)
+        .await
+        .expect("Client 1 detach timed out")
+        .expect("join pty1_task")
+        .expect("pty1_task Ok");
+    assert_eq!(detach_rc, 0, "Client 1 must detach cleanly with Ok(0)");
+    mux1.unregister_channel(ch1).await;
+    mux1.close().await;
+    println!("[T13] Client 1 detached cleanly (rc=0) & closed transport while bg job runs");
+
+    // 2. Wait 450 ms with ZERO clients connected so background job fires while detached!
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 3. Brand-new Client 2 lists sessions & asserts `judge-dev` is persistent + detached.
+    let mux2 = connect_agile(cli_cfg).await.expect("connect client 2");
+    let backend2 = RemoteAgentBackend::new(Arc::clone(&mux2), "localhost");
+    let sessions = backend2.list_sessions().await.expect("list_sessions");
+    let judge_sess = sessions
+        .iter()
+        .find(|s| s.name.as_deref() == Some("judge-dev"))
+        .unwrap_or_else(|| panic!("expected 'judge-dev' in list_sessions, got: {sessions:?}"));
+    assert!(judge_sess.persistent, "judge-dev must have persistent == true");
+    assert_eq!(
+        judge_sess.state.as_deref(),
+        Some("detached"),
+        "judge-dev must be detached while 0 clients are connected"
+    );
+    println!(
+        "[T13] Client 2 list_sessions: found 'judge-dev' (persistent={}, state={:?}, id={})",
+        judge_sess.persistent, judge_sess.state, judge_sess.session_id
+    );
+
+    // 4. Client 2 reattaches, verifies replay delivers `PERSIST_BG_ALIVE_99`, sends live cmd, detaches.
+    let attach_target = format_attach_pty_target(Some("judge-dev"));
+    let (ch2, rx2) = mux2
+        .open_channel(
+            ChannelKind::Pty,
+            QosTier::Tier1InteractivePty,
+            attach_target,
+        )
+        .await
+        .expect("reattach judge-dev");
+
+    let (mut in2_w, in2_r) = tokio::io::duplex(4096);
+    let (out2_w, mut out2_r) = tokio::io::duplex(64 * 1024);
+
+    let mux2_pty = Arc::clone(&mux2);
+    let pty2_task = tokio::spawn(async move {
+        run_pty_io_with_options(
+            mux2_pty,
+            ch2,
+            rx2,
+            in2_r,
+            out2_w,
+            24,
+            80,
+            PtyRunOptions {
+                watch_sigwinch: false,
+                enable_tilde_escapes: true,
+            },
+        )
+        .await
+    });
+
+    let mut out2_buf = Vec::new();
+    read_until_needle(
+        &mut out2_r,
+        &mut out2_buf,
+        b"PERSIST_BG_ALIVE_99",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("initial_replay must deliver background job output PERSIST_BG_ALIVE_99");
+    println!(
+        "[T13] Client 2 reattach replay delivered PERSIST_BG_ALIVE_99 ({} replay bytes)",
+        out2_buf.len()
+    );
+
+    in2_w
+        .write_all(b"printf 'REATTACH_%s_OK\\n' 'LIVE'\n")
+        .await
+        .expect("send live reattach command");
+    in2_w.flush().await.expect("flush live command");
+    read_until_needle(
+        &mut out2_r,
+        &mut out2_buf,
+        b"REATTACH_LIVE_OK",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("live command after reattach must return REATTACH_LIVE_OK");
+
+    in2_w.write_all(b"\r~d").await.expect("detach client 2");
+    in2_w.flush().await.expect("flush client 2 detach");
+    let detach2_rc = timeout(Duration::from_secs(5), pty2_task)
+        .await
+        .expect("Client 2 detach timed out")
+        .expect("join pty2_task")
+        .expect("pty2_task Ok");
+    assert_eq!(detach2_rc, 0);
+    mux2.unregister_channel(ch2).await;
+
+    // 5. Kill session & verify it is gone from `list_sessions`.
+    let killed = run_kill_session(Arc::clone(&mux2), "judge-dev")
+        .await
+        .expect("run_kill_session");
+    assert!(killed, "run_kill_session('judge-dev') must return true");
+    let after_kill = backend2.list_sessions().await.expect("list_sessions after kill");
+    assert!(
+        after_kill.iter().all(|s| s.name.as_deref() != Some("judge-dev")),
+        "judge-dev must not remain after kill_session: {after_kill:?}"
+    );
+    println!("[T13] Reattach live exec + detach + run_kill_session('judge-dev')=true -> PASS!");
+
+    mux2.close().await;
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// TARGET 14 — Recursive Dir Sync (Mini-Bundles, Incremental Skip & Delete)
+// ============================================================================
+
+#[tokio::test]
+async fn target_14_recursive_dir_sync_mini_bundles_incremental_skip_and_delete() {
+    println!(
+        "\n=== TARGET 14: Recursive Dir Sync (Mini-Bundles, Incremental Skip & Delete) ==="
+    );
+    let (srv, dir) = start_nshd_handle("t14").await;
+    let cli_cfg = AgileConfig::new(
+        srv.quic_addr,
+        srv.h2_addr,
+        "localhost",
+        Some(srv.fingerprint.clone()),
+    );
+    let mux = connect_agile(cli_cfg).await.expect("connect mux");
+
+    let src_dir = dir.join("src");
+    let remote_dir = dir.join("remote");
+    let dl_dir = dir.join("download");
+    std::fs::create_dir_all(&src_dir).expect("create src_dir");
+
+    // 1. Populate rich source tree:
+    //    - 120 tiny files across nested subdirectories (< 64 KiB -> Zstd mini-bundles)
+    for i in 0..120u32 {
+        let sub = src_dir.join(format!("pkg_{:02}/mod_{:02}", i / 20, (i / 5) % 4));
+        std::fs::create_dir_all(&sub).expect("create nested dir");
+        std::fs::write(
+            sub.join(format!("file_{i:03}.txt")),
+            format!("tiny file #{i:03} content payload for NSH Zstd mini-bundle verification\n"),
+        )
+        .expect("write tiny file");
+    }
+
+    //    - 2 large files (>= 256 KiB -> PQ-TCP / QUIC bulk engine)
+    let mut large_rand = vec![0u8; 300 * 1024];
+    fill_prng(&mut large_rand, 0x1414_2828_3C3C_5050);
+    std::fs::write(src_dir.join("large_random.bin"), &large_rand).expect("write large_random.bin");
+
+    let large_comp: Vec<u8> = b"NSH_REPEATABLE_COMPRESSIBLE_BLOCK_0123456789\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(280 * 1024)
+        .collect();
+    std::fs::write(src_dir.join("large_comp.log"), &large_comp).expect("write large_comp.log");
+
+    //    - 1 executable script with 0o755 permissions
+    let script_path = src_dir.join("bin/deploy.sh");
+    std::fs::create_dir_all(script_path.parent().unwrap()).expect("create bin dir");
+    std::fs::write(&script_path, "#!/bin/sh\necho deploy_ok\n").expect("write script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755");
+
+    //    - 1 relative symlink
+    symlink("bin/deploy.sh", src_dir.join("current_deploy.sh")).expect("create relative symlink");
+
+    //    - Excluded junk (`target/artifact.o`, `scratch.tmp`)
+    std::fs::create_dir_all(src_dir.join("target")).expect("create target dir");
+    std::fs::write(src_dir.join("target/artifact.o"), b"excluded object file").unwrap();
+    std::fs::write(src_dir.join("scratch.tmp"), b"excluded temp file").unwrap();
+
+    let opts = DirSyncOptions {
+        preserve: true,
+        delete: true,
+        excludes: vec!["target".to_owned(), "*.tmp".to_owned()],
+        ..Default::default()
+    };
+
+    // 2. First upload.
+    let up1 = run_dir_copy(
+        Arc::clone(&mux),
+        &src_dir,
+        remote_dir.to_str().unwrap(),
+        true,
+        &opts,
+    )
+    .await
+    .expect("1st run_dir_copy upload");
+    println!(
+        "[T14] Upload #1: transferred={}, tiny_bundled={}, bundles={}, symlinks={}, total={} B, wire={} B, elapsed={} ms",
+        up1.files_transferred,
+        up1.tiny_bundled_files,
+        up1.bundles_sent,
+        up1.symlinks_created,
+        up1.total_bytes,
+        up1.wire_bytes,
+        up1.elapsed_ms,
+    );
+    assert!(up1.tiny_bundled_files >= 120, "expected >=120 tiny_bundled_files, got {}", up1.tiny_bundled_files);
+    assert!(up1.bundles_sent >= 1, "expected >=1 bundles_sent");
+    assert!(up1.files_transferred >= 122, "expected >=122 files_transferred, got {}", up1.files_transferred);
+    assert!(!remote_dir.join("target/artifact.o").exists(), "excluded target/artifact.o leaked");
+    assert!(!remote_dir.join("scratch.tmp").exists(), "excluded scratch.tmp leaked");
+    assert_eq!(
+        std::fs::metadata(remote_dir.join("bin/deploy.sh"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o755,
+        "executable 0o755 permission not preserved remotely"
+    );
+    assert_eq!(
+        std::fs::read_link(remote_dir.join("current_deploy.sh")).unwrap(),
+        PathBuf::from("bin/deploy.sh"),
+        "relative symlink target not preserved remotely"
+    );
+    let expected_snap = snapshot_tree(&src_dir, &["target"]);
+    let remote_snap = snapshot_tree(&remote_dir, &[]);
+    assert_eq!(remote_snap, expected_snap, "remote tree must be BLAKE3 + mode + symlink identical");
+
+    // 3. Second identical upload -> 0-RTT unchanged skip!
+    let up2 = run_dir_copy(
+        Arc::clone(&mux),
+        &src_dir,
+        remote_dir.to_str().unwrap(),
+        true,
+        &opts,
+    )
+    .await
+    .expect("2nd run_dir_copy upload");
+    println!(
+        "[T14] Upload #2 (incremental): transferred={}, skipped={}, bundles={}, elapsed={} ms",
+        up2.files_transferred, up2.files_skipped, up2.bundles_sent, up2.elapsed_ms
+    );
+    assert_eq!(up2.files_transferred, 0, "2nd upload must transfer 0 files");
+    assert!(up2.files_skipped >= 122, "2nd upload must skip >=122 files, got {}", up2.files_skipped);
+
+    // 4. Delete 1 file locally + add 1 extraneous file remotely -> 3rd upload with delete=true.
+    std::fs::remove_file(src_dir.join("pkg_00/mod_00/file_000.txt")).expect("remove local file");
+    std::fs::write(remote_dir.join("extraneous_remote.txt"), b"should be deleted").unwrap();
+    let up3 = run_dir_copy(
+        Arc::clone(&mux),
+        &src_dir,
+        remote_dir.to_str().unwrap(),
+        true,
+        &opts,
+    )
+    .await
+    .expect("3rd run_dir_copy upload");
+    println!(
+        "[T14] Upload #3 (--delete): transferred={}, skipped={}, deleted={}, elapsed={} ms",
+        up3.files_transferred, up3.files_skipped, up3.files_deleted, up3.elapsed_ms
+    );
+    assert!(up3.files_deleted >= 2, "expected >=2 files_deleted, got {}", up3.files_deleted);
+    let expected_after_del = snapshot_tree(&src_dir, &["target"]);
+    let remote_after_del = snapshot_tree(&remote_dir, &[]);
+    assert_eq!(
+        remote_after_del, expected_after_del,
+        "remote tree must mirror local exactly after --delete"
+    );
+
+    // 5. Download remote tree into fresh local dir and verify exact equivalence.
+    let dl_stats = run_dir_copy(
+        Arc::clone(&mux),
+        &dl_dir,
+        remote_dir.to_str().unwrap(),
+        false,
+        &opts,
+    )
+    .await
+    .expect("run_dir_copy download");
+    println!(
+        "[T14] Download: transferred={}, tiny_bundled={}, bundles={}, symlinks={}, elapsed={} ms",
+        dl_stats.files_transferred,
+        dl_stats.tiny_bundled_files,
+        dl_stats.bundles_sent,
+        dl_stats.symlinks_created,
+        dl_stats.elapsed_ms
+    );
+    let dl_snap = snapshot_tree(&dl_dir, &[]);
+    assert_eq!(
+        dl_snap, expected_after_del,
+        "downloaded tree must match source byte-for-byte + symlink + mode"
+    );
+    assert_eq!(
+        std::fs::metadata(dl_dir.join("bin/deploy.sh")).unwrap().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::read_link(dl_dir.join("current_deploy.sh")).unwrap(),
+        PathBuf::from("bin/deploy.sh")
+    );
+
+    mux.close().await;
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// TARGET 15 — Two-Hop End-to-End PQ ProxyJump & `-W` Stdio Forward
+// ============================================================================
+
+#[tokio::test]
+async fn target_15_two_hop_end_to_end_pq_proxy_jump_and_stdio_forward() {
+    println!("\n=== TARGET 15: Two-Hop End-to-End PQ ProxyJump & `-W` Stdio Forward ===");
+    let (jump_srv, jump_dir) = start_nshd_handle("t15-jump").await;
+    let (target_srv, target_dir) = start_nshd_handle("t15-target").await;
+    assert_ne!(
+        jump_srv.fingerprint, target_srv.fingerprint,
+        "jump and target servers must have distinct host fingerprints"
+    );
+
+    let jump_spec = TargetSpec::parse(
+        &format!(
+            "127.0.0.1:{},{}",
+            jump_srv.quic_addr.port(),
+            jump_srv.h2_addr.port()
+        ),
+        &TargetOverrides {
+            pinned_fp: Some(jump_srv.fingerprint.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("parse jump_spec");
+
+    let target_spec = TargetSpec::parse(
+        &format!(
+            "127.0.0.1:{},{}",
+            target_srv.quic_addr.port(),
+            target_srv.h2_addr.port()
+        ),
+        &TargetOverrides {
+            pinned_fp: Some(target_srv.fingerprint.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("parse target_spec");
+
+    // 1. Connect client -> jump_srv -> target_srv with end-to-end PQ TLS & pinned target_srv FP.
+    let t0 = Instant::now();
+    let res = connect_via_jump_specs(std::slice::from_ref(&jump_spec), &target_spec)
+        .await
+        .expect("2-hop connect_via_jump_specs");
+    let connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res.hop_count, 1);
+    assert_eq!(res.guard.hop_count(), 1);
+
+    // 2. Verify via `run_doctor` that inner session reached `target_srv` with X25519MLKEM768.
+    let doc = run_doctor(Arc::clone(&res.mux), "target-via-jump")
+        .await
+        .expect("run_doctor over 2-hop tunnel");
+    assert_eq!(
+        doc.server.fingerprint, target_srv.fingerprint,
+        "inner session must terminate on target_srv, not jump_srv"
+    );
+    assert!(doc.pq_verified, "inner 2-hop session must verify PQ suite");
+    assert!(
+        doc.kx_group.contains("X25519MLKEM768") || doc.pq_suite_id == SUITE_DEFAULT_PQ,
+        "expected mandatory X25519MLKEM768 on inner hop, got kx={} suite={}",
+        doc.kx_group,
+        doc.pq_suite_hex
+    );
+    println!(
+        "[T15] 2-hop connect ({connect_ms:.1} ms): target_fp={} kx={} carrier={} -> VERIFIED!",
+        doc.server.fingerprint, doc.kx_group, doc.carrier
+    );
+
+    // 3. Execute command over 2-hop tunnel.
+    let (code, stdout, _) =
+        exec_capture(Arc::clone(&res.mux), "printf 'TWO_HOP_PQ_OK\\n'").await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "TWO_HOP_PQ_OK\n");
+
+    // 4. Copy 256 KiB random file across 2-hop tunnel and verify exact BLAKE3 hash.
+    let mut payload = vec![0u8; 256 * 1024];
+    fill_prng(&mut payload, 0x1515_AAAA_BBBB_CCCC);
+    let src_file = target_dir.join("two_hop_src.bin");
+    let dst_file = target_dir.join("two_hop_dst.bin");
+    std::fs::write(&src_file, &payload).expect("write 256 KiB source");
+    let cp_stats = run_file_copy(
+        Arc::clone(&res.mux),
+        &src_file,
+        &dst_file,
+        true,
+        ChunkProfile::DEFAULT,
+    )
+    .await
+    .expect("run_file_copy over 2-hop tunnel");
+    let dst_bytes = std::fs::read(&dst_file).expect("read copied file");
+    assert_eq!(
+        blake3::hash(&payload),
+        blake3::hash(&dst_bytes),
+        "2-hop file copy BLAKE3 mismatch"
+    );
+    println!(
+        "[T15] 2-hop exec=OK + 256 KiB file copy ({} bytes, BLAKE3 verified) -> PASS!",
+        cp_stats.total_bytes
+    );
+
+    // 5. MITM resistance: pinning `jump_srv.fingerprint` while targeting `target_srv` MUST FAIL!
+    let mitm_spec = TargetSpec::parse(
+        &format!(
+            "127.0.0.1:{},{}",
+            target_srv.quic_addr.port(),
+            target_srv.h2_addr.port()
+        ),
+        &TargetOverrides {
+            pinned_fp: Some(jump_srv.fingerprint.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("parse mitm_spec");
+    let mitm_err = match connect_via_jump_specs(std::slice::from_ref(&jump_spec), &mitm_spec).await {
+        Ok(_) => panic!("MITM test failed: wrong pinned target fingerprint was accepted!"),
+        Err(err) => err,
+    };
+    println!("[T15] MITM resistance (wrong target FP pinned): cleanly rejected ({mitm_err})");
+
+    // 6. Exercise `run_stdio_forward` (`nsh -W`) through `jump_srv` to a live TCP echo listener!
+    let echo_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind TCP echo listener");
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let jump_mux = connect_target(&jump_spec).await.expect("connect to jump_srv for -W");
+    let (mut stdin_w, stdin_r) = tokio::io::duplex(4096);
+    let (stdout_w, mut stdout_r) = tokio::io::duplex(4096);
+    let echo_payload = b"NSH_STDIO_FORWARD_W_ECHO_PAYLOAD_12345\n";
+    let fwd_mux = Arc::clone(&jump_mux);
+    let target_hp = echo_addr.to_string();
+    let fwd_task = tokio::spawn(async move {
+        run_stdio_forward(fwd_mux, &target_hp, stdin_r, stdout_w).await
+    });
+
+    stdin_w.write_all(echo_payload).await.expect("write echo payload");
+    stdin_w.shutdown().await.expect("shutdown stdin_w");
+    drop(stdin_w);
+
+    let mut echoed = Vec::new();
+    timeout(Duration::from_secs(5), stdout_r.read_to_end(&mut echoed))
+        .await
+        .expect("timeout reading -W echo")
+        .expect("read -W echo");
+    timeout(Duration::from_secs(5), fwd_task)
+        .await
+        .expect("timeout joining run_stdio_forward")
+        .expect("join run_stdio_forward")
+        .expect("run_stdio_forward Ok");
+    assert_eq!(echoed, echo_payload, "nsh -W stdio forward echo payload mismatch");
+    let _ = timeout(Duration::from_secs(2), echo_task).await;
+    println!(
+        "[T15] `run_stdio_forward` (`nsh -W`) echoed {} exact bytes -> PASS!",
+        echoed.len()
+    );
+
+    // 7. Clean shutdown of inner mux, jump mux, RAII JumpTunnelGuard, and both servers.
+    res.mux.close().await;
+    res.guard.shutdown().await;
+    jump_mux.close().await;
+    jump_srv.shutdown();
+    target_srv.shutdown();
+    let _ = std::fs::remove_dir_all(&jump_dir);
+    let _ = std::fs::remove_dir_all(&target_dir);
+}
+
+// ============================================================================
+// TARGET 16 — StrictModes, Per-IP Rate Limiter & Shell Completions
+// ============================================================================
+
+#[tokio::test]
+async fn target_16_strict_modes_rate_limiter_completions_and_packaging() {
+    println!(
+        "\n=== TARGET 16: StrictModes, Per-IP Rate Limiter & Shell Completions ==="
+    );
+    let dir = temp_dir("t16");
+
+    // 1. StrictModes permission checks (`0o666` rejected, `0o600` accepted).
+    let ssh_dir = dir.join("dot_ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create ssh_dir");
+    std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 ssh_dir");
+
+    let (valid_seed, valid_pub) = gen_ed25519_keypair();
+    let (bad_seed, bad_pub) = gen_ed25519_keypair();
+    let ak_path = ssh_dir.join("authorized_keys");
+    std::fs::write(
+        &ak_path,
+        format!("{}\n", format_openssh_ed25519_pubkey(&valid_pub, "valid@judge")),
+    )
+    .expect("write authorized_keys");
+
+    std::fs::set_permissions(&ak_path, std::fs::Permissions::from_mode(0o666))
+        .expect("chmod 0666 authorized_keys");
+    let strict_err = check_strict_modes(&ak_path)
+        .expect_err("check_strict_modes MUST reject world-writable 0o666 authorized_keys");
+    assert!(
+        strict_err.to_string().contains("StrictModes"),
+        "unexpected StrictModes error: {strict_err}"
+    );
+
+    std::fs::set_permissions(&ak_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 authorized_keys");
+    check_strict_modes(&ak_path).expect("check_strict_modes MUST accept 0o600 authorized_keys");
+    println!("[T16] StrictModes: 0o666 rejected ({strict_err}), 0o600 accepted -> PASS!");
+
+    // 2. Live per-IP sliding-window rate limiter (`rate_limit_max_failures: Some(3)`).
+    let srv_cfg = NshdConfig {
+        quic_listen: localhost_ephemeral(),
+        h2_listen: localhost_ephemeral(),
+        identity_dir: dir.join("identity"),
+        audit_log: Some(dir.join("audit.jsonl")),
+        stdio_mode: false,
+        session_ttl_secs: 600,
+    };
+    let srv = NshdHandle::start_with_auth(
+        srv_cfg,
+        NshdAuthOptions {
+            authorized_keys: Some(ak_path),
+            strict_modes: true,
+            enforce_key_options: true,
+            rate_limit_max_failures: Some(3),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start rate-limited nshd");
+
+    for attempt in 1..=3 {
+        match connect_with_ed25519_seed(&srv, &bad_seed, &bad_pub).await {
+            Err(TransportError::CarrierAttachRejected { code: 401, message }) => {
+                println!("[T16] Unauthorized attempt #{attempt}/3 -> 401 ({message})");
+            }
+            other => panic!(
+                "expected 401 CarrierAttachRejected on unauthorized attempt #{attempt}, got: {}",
+                other.err().map(|e| e.to_string()).unwrap_or_else(|| "Ok".into())
+            ),
+        }
+    }
+
+    // 4th attempt — EVEN WITH A VALID KEY from the same IP — MUST BE RATE-LIMITED (401)!
+    match connect_with_ed25519_seed(&srv, &valid_seed, &valid_pub).await {
+        Err(TransportError::CarrierAttachRejected { code: 401, message }) => {
+            let lower = message.to_ascii_lowercase();
+            assert!(
+                lower.contains("rate limit") || lower.contains("too many"),
+                "expected rate-limit error message on 4th attempt, got: '{message}'"
+            );
+            println!(
+                "[T16] 4th attempt (valid key from locked-out IP) -> blocked 401 ({message}) -> PASS!"
+            );
+        }
+        other => panic!(
+            "expected 401 rate-limit rejection on 4th attempt, got: {}",
+            other.err().map(|e| e.to_string()).unwrap_or_else(|| "Ok".into())
+        ),
+    }
+
+    // 3. Shell completions for Bash, Zsh, and Fish cover all core v1.0.0 subcommands.
+    let required_subcommands = ["attach", "kill-session", "completions", "cp", "mcp"];
+    for shell in [ShellKind::Bash, ShellKind::Zsh, ShellKind::Fish] {
+        let script = generate_completions(shell);
+        assert!(
+            !script.trim().is_empty(),
+            "generated {shell:?} completion script must not be empty"
+        );
+        for sub in required_subcommands {
+            assert!(
+                script.contains(sub),
+                "{shell:?} completion script missing core v1.0.0 subcommand '{sub}'"
+            );
+        }
+        println!(
+            "[T16] Completions ({shell:?}): {} bytes, contains all core subcommands {required_subcommands:?}",
+            script.len()
+        );
+    }
+
+    srv.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

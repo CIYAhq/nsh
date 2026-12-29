@@ -10,7 +10,7 @@ env:
 
 jobs:
   linux-check-and-judge:
-    name: Linux — Clippy, Unit Tests & 11-Target Adversarial Judge
+    name: Linux — Clippy, Unit Tests & 16-Target Adversarial Judge
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,8 +31,32 @@ jobs:
       - name: Release Build
         run: cargo build --release --workspace
 
-      - name: Independent Adversarial Judge (11 Hard Targets)
+      - name: Independent Adversarial Judge (16 Hard Targets)
         run: cargo test --release -p nsh-cli --test adversarial_judge -- --nocapture --test-threads=1
+
+      - name: Verify shell completions and Homebrew formula generator
+        run: |
+          ./target/release/nsh completions bash | bash -n
+          ./target/release/nsh completions zsh > /dev/null
+          ./target/release/nsh completions fish > /dev/null
+          python3 - <<'PY'
+          import tempfile, subprocess, pathlib
+          with tempfile.TemporaryDirectory() as d:
+              sums = pathlib.Path(d) / "SHA256SUMS"
+              h = "a" * 64
+              sums.write_text("\n".join(
+                  f"{h}  {b}-{p}"
+                  for b in ("nsh", "nshd")
+                  for p in ("macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64")
+              ) + "\n")
+              out = pathlib.Path(d) / "nsh.rb"
+              subprocess.run(
+                  ["python3", "scripts/update-homebrew-formula.py", "--version", "1.0.0", "--sha256sums", str(sums), "--output", str(out)],
+                  check=True,
+              )
+              txt = out.read_text()
+              assert 'class Nsh < Formula' in txt and 'version "1.0.0"' in txt
+          PY
 
   macos-check:
     name: macOS (Apple Silicon) — Clippy, Unit Tests & Release Build
