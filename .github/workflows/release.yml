@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset_suffix: linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset_suffix: linux-aarch64
+          - os: macos-latest
+            asset_suffix: macos-aarch64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/nsh "dist/nsh-${{ matrix.asset_suffix }}"
+          cp target/release/nshd "dist/nshd-${{ matrix.asset_suffix }}"
+          chmod +x "dist/nsh-${{ matrix.asset_suffix }}" "dist/nshd-${{ matrix.asset_suffix }}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.asset_suffix }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and BLAKE3SUMS
+        run: |
+          cd all-artifacts
+          chmod +x nsh-* nshd-*
+          sha256sum nsh-* nshd-* > SHA256SUMS
+          python3 -m pip install --quiet blake3
+          python3 - <<'PY'
+          import glob, blake3
+          lines = []
+          for name in sorted(glob.glob("nsh-*") + glob.glob("nshd-*")):
+              h = blake3.blake3()
+              with open(name, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              lines.append(f"{h.hexdigest()}  {name}\n")
+          with open("BLAKE3SUMS", "w") as out:
+              out.writelines(lines)
+          PY
+          cat SHA256SUMS
+          echo "---"
+          cat BLAKE3SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            all-artifacts/nsh-*
+            all-artifacts/nshd-*
+            all-artifacts/SHA256SUMS
+            all-artifacts/BLAKE3SUMS

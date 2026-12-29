@@ -1,0 +1,18 @@
+[package]
+name = "nsh-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+bytes.workspace = true
+nix.workspace = true
+libc.workspace = true
+vt100.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zstd.workspace = true

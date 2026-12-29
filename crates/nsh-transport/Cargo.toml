@@ -1,0 +1,20 @@
+[package]
+name = "nsh-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nsh-proto.workspace = true
+nsh-crypto.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+h2.workspace = true
+http.workspace = true
+socket2.workspace = true
+rand.workspace = true

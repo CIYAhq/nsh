@@ -1,0 +1,13 @@
+[package]
+name = "nsh-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+ciborium.workspace = true
+zstd.workspace = true
+blake3.workspace = true

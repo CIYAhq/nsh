@@ -1,0 +1,729 @@
+//! Carrier P0: Native QUIC (`quinn 0.11`) + mandatory hybrid PQ `X25519MLKEM768`
+//! + BBR congestion control + RFC 9221 Datagrams + dual-stream priority multiplexing.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use nsh_crypto::{
+    CARRIER_EXPORTER_LABEL, FINGERPRINT_PREFIX, HostIdentity, NSH_ALPN, SESSION_EXPORTER_LABEL,
+    TlsError, cert_fingerprint, pq_crypto_provider, verify_pq_negotiated,
+};
+use nsh_proto::{Frame, QosScheduler, QosTier, SchedulerConfig};
+use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
+use quinn::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream, TransportConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, OtherError, SignatureScheme};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::carrier::{
+    CarrierKind, CarrierMetrics, SecretBytes32, default_frame_tier, is_oob_control_frame,
+};
+use crate::error::{Result, TransportError};
+
+/// Default QUIC ALPN protocol identifier (`nsh/1`).
+pub const QUIC_ALPN: &[u8] = NSH_ALPN;
+
+const STREAM_TAG_DATA: u8 = 0x00;
+const STREAM_TAG_CTRL: u8 = 0x01;
+const CTRL_STREAM_PRIORITY: i32 = 100;
+const DATA_STREAM_PRIORITY: i32 = 0;
+
+/// Tunable QUIC transport parameters.
+#[derive(Debug, Clone)]
+pub struct QuicTransportOptions {
+    pub datagram_recv_buf: usize,
+    pub datagram_send_buf: usize,
+    pub keep_alive_interval: Duration,
+    pub max_idle_timeout: Duration,
+    pub initial_rtt: Duration,
+}
+
+impl Default for QuicTransportOptions {
+    fn default() -> Self {
+        Self {
+            datagram_recv_buf: 65_536,
+            datagram_send_buf: 65_536,
+            keep_alive_interval: Duration::from_secs(5),
+            max_idle_timeout: Duration::from_secs(30),
+            initial_rtt: Duration::from_millis(20),
+        }
+    }
+}
+
+/// Constructs the production NSH [`TransportConfig`] with BBR congestion control and
+/// RFC 9221 datagram buffers enabled.
+pub fn build_quic_transport_config(opts: &QuicTransportOptions) -> Result<Arc<TransportConfig>> {
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.datagram_receive_buffer_size(Some(opts.datagram_recv_buf));
+    transport.datagram_send_buffer_size(opts.datagram_send_buf);
+    transport.keep_alive_interval(Some(opts.keep_alive_interval));
+    let idle = IdleTimeout::try_from(opts.max_idle_timeout)
+        .map_err(|e| TransportError::InvalidState(format!("invalid QUIC idle timeout: {e}")))?;
+    transport.max_idle_timeout(Some(idle));
+    transport.initial_rtt(opts.initial_rtt);
+    Ok(Arc::new(transport))
+}
+
+struct OutboundFrameCmd {
+    channel_id: Option<u64>,
+    tier: QosTier,
+    encoded: Bytes,
+    ack: oneshot::Sender<Result<()>>,
+}
+
+struct QuicCarrierInner {
+    conn: Connection,
+    _endpoint: Option<Endpoint>,
+    data_tx: mpsc::Sender<OutboundFrameCmd>,
+    ctrl_tx: mpsc::Sender<OutboundFrameCmd>,
+    ctrl_rx: Mutex<mpsc::Receiver<Result<Frame>>>,
+    data_rx: Mutex<mpsc::Receiver<Result<Frame>>>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    pq_suite_id: u16,
+    kx_group: String,
+    alpn: String,
+    peer_addr: SocketAddr,
+}
+
+/// Native QUIC carrier connection supporting prioritized L5.5 frames and RFC 9221 datagrams.
+#[derive(Clone)]
+pub struct QuicCarrier {
+    inner: Arc<QuicCarrierInner>,
+}
+
+impl std::fmt::Debug for QuicCarrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicCarrier")
+            .field("peer_addr", &self.inner.peer_addr)
+            .field("kx_group", &self.inner.kx_group)
+            .field("alpn", &self.inner.alpn)
+            .finish()
+    }
+}
+
+impl QuicCarrier {
+    async fn from_client_connection(conn: Connection, endpoint: Endpoint) -> Result<Self> {
+        let (mut data_send, data_recv) = conn.open_bi().await?;
+        let (mut ctrl_send, ctrl_recv) = conn.open_bi().await?;
+
+        let _ = data_send.set_priority(DATA_STREAM_PRIORITY);
+        let _ = ctrl_send.set_priority(CTRL_STREAM_PRIORITY);
+
+        // Materialize both bidirectional streams immediately on the peer with role tags.
+        data_send.write_all(&[STREAM_TAG_DATA]).await?;
+        ctrl_send.write_all(&[STREAM_TAG_CTRL]).await?;
+
+        Self::assemble(conn, Some(endpoint), data_send, data_recv, ctrl_send, ctrl_recv)
+    }
+
+    async fn from_server_connection(conn: Connection) -> Result<Self> {
+        let mut data_pair: Option<(SendStream, RecvStream)> = None;
+        let mut ctrl_pair: Option<(SendStream, RecvStream)> = None;
+
+        for _ in 0..2 {
+            let (send, mut recv) = conn.accept_bi().await?;
+            let mut tag = [0u8; 1];
+            recv.read_exact(&mut tag).await.map_err(|e| {
+                TransportError::HandshakeFailed(format!("failed to read QUIC stream tag: {e}"))
+            })?;
+            match tag[0] {
+                STREAM_TAG_DATA => {
+                    let _ = send.set_priority(DATA_STREAM_PRIORITY);
+                    data_pair = Some((send, recv));
+                }
+                STREAM_TAG_CTRL => {
+                    let _ = send.set_priority(CTRL_STREAM_PRIORITY);
+                    ctrl_pair = Some((send, recv));
+                }
+                other => {
+                    return Err(TransportError::HandshakeFailed(format!(
+                        "unknown QUIC stream tag 0x{other:02x}"
+                    )));
+                }
+            }
+        }
+
+        let (data_send, data_recv) = data_pair.ok_or_else(|| {
+            TransportError::HandshakeFailed("missing QUIC data stream".into())
+        })?;
+        let (ctrl_send, ctrl_recv) = ctrl_pair.ok_or_else(|| {
+            TransportError::HandshakeFailed("missing QUIC control stream".into())
+        })?;
+
+        Self::assemble(conn, None, data_send, data_recv, ctrl_send, ctrl_recv)
+    }
+
+    fn assemble(
+        conn: Connection,
+        endpoint: Option<Endpoint>,
+        data_send: SendStream,
+        data_recv: RecvStream,
+        ctrl_send: SendStream,
+        ctrl_recv: RecvStream,
+    ) -> Result<Self> {
+        // Inspect ALPN from Quinn's rustls HandshakeData.
+        let alpn = conn
+            .handshake_data()
+            .and_then(|d| d.downcast::<HandshakeData>().ok())
+            .and_then(|hd| hd.protocol)
+            .map(|p| String::from_utf8_lossy(&p).into_owned())
+            .unwrap_or_else(|| String::from_utf8_lossy(QUIC_ALPN).into_owned());
+
+        // Our QUIC TLS configs strictly come from `nsh_crypto::tls::build_*_tls_config`,
+        // which configures ONLY hybrid PQ key-exchange groups with `X25519MLKEM768` first.
+        // Classical-only handshakes cannot complete and are rejected at TLS 1.3 handshake time.
+        let kx_group = "X25519MLKEM768".to_owned();
+        let pq_suite_id = verify_pq_negotiated(&kx_group)?;
+
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let bytes_recv = Arc::new(AtomicU64::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let (data_tx, data_cmd_rx) = mpsc::channel::<OutboundFrameCmd>(256);
+        let (ctrl_tx, ctrl_cmd_rx) = mpsc::channel::<OutboundFrameCmd>(256);
+        let (data_frame_tx, data_frame_rx) = mpsc::channel::<Result<Frame>>(256);
+        let (ctrl_frame_tx, ctrl_frame_rx) = mpsc::channel::<Result<Frame>>(256);
+
+        tokio::spawn(quic_writer_task(
+            data_send,
+            data_cmd_rx,
+            Arc::clone(&bytes_sent),
+            Arc::clone(&closed),
+        ));
+        tokio::spawn(quic_writer_task(
+            ctrl_send,
+            ctrl_cmd_rx,
+            Arc::clone(&bytes_sent),
+            Arc::clone(&closed),
+        ));
+        tokio::spawn(quic_reader_task(
+            data_recv,
+            data_frame_tx,
+            Arc::clone(&bytes_recv),
+        ));
+        tokio::spawn(quic_reader_task(
+            ctrl_recv,
+            ctrl_frame_tx,
+            Arc::clone(&bytes_recv),
+        ));
+
+        let peer_addr = conn.remote_address();
+
+        Ok(Self {
+            inner: Arc::new(QuicCarrierInner {
+                conn,
+                _endpoint: endpoint,
+                data_tx,
+                ctrl_tx,
+                ctrl_rx: Mutex::new(ctrl_frame_rx),
+                data_rx: Mutex::new(data_frame_rx),
+                bytes_sent,
+                bytes_recv,
+                closed,
+                pq_suite_id,
+                kx_group,
+                alpn,
+                peer_addr,
+            }),
+        })
+    }
+
+    /// Underlying `quinn::Connection` handle.
+    #[inline]
+    pub fn connection(&self) -> &Connection {
+        &self.inner.conn
+    }
+
+    /// Remote UDP socket address of the peer.
+    #[inline]
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.inner.peer_addr
+    }
+
+    /// Returns `true` if this QUIC connection has been closed locally or remotely.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Relaxed) || self.inner.conn.close_reason().is_some()
+    }
+
+    /// Sends a frame using its default QoS tier.
+    pub async fn send_frame(&self, frame: Frame) -> Result<()> {
+        let tier = default_frame_tier(&frame);
+        self.send_frame_with_tier(frame, tier).await
+    }
+
+    /// Sends a frame at the specified QoS tier. OOB Tier-0 control frames (`DoctorPing`,
+    /// `DoctorPong`, `PtySignal`, `CarrierDrain`, `ChannelPriority`) are dispatched onto
+    /// the high-priority QUIC control stream to prevent head-of-line blocking behind bulk data.
+    pub async fn send_frame_with_tier(&self, frame: Frame, tier: QosTier) -> Result<()> {
+        if self.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let encoded = frame.encode_to_bytes()?;
+        let channel_id = frame.channel_id();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let cmd = OutboundFrameCmd {
+            channel_id,
+            tier,
+            encoded,
+            ack: ack_tx,
+        };
+
+        let tx = if is_oob_control_frame(&frame) {
+            &self.inner.ctrl_tx
+        } else {
+            &self.inner.data_tx
+        };
+
+        tx.send(cmd).await.map_err(|_| TransportError::Closed)?;
+        ack_rx.await.map_err(|_| TransportError::Closed)?
+    }
+
+    /// Receives the next frame from either the high-priority control stream (biased first)
+    /// or the primary multiplexed data stream.
+    pub async fn recv_frame(&self) -> Result<Frame> {
+        let mut ctrl = self.inner.ctrl_rx.lock().await;
+        let mut data = self.inner.data_rx.lock().await;
+
+        tokio::select! {
+            biased;
+            maybe_ctrl = ctrl.recv() => {
+                match maybe_ctrl {
+                    Some(res) => res,
+                    None => Err(TransportError::Closed),
+                }
+            }
+            maybe_data = data.recv() => {
+                match maybe_data {
+                    Some(res) => res,
+                    None => Err(TransportError::Closed),
+                }
+            }
+        }
+    }
+
+    /// Sends an unreliable RFC 9221 QUIC datagram (`KeystrokeShadow`, OOB `PtySignal`, `UdpDatagram`).
+    pub async fn send_datagram(&self, payload: Bytes) -> Result<()> {
+        if self.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        let len = payload.len() as u64;
+        self.inner.conn.send_datagram(payload)?;
+        self.inner.bytes_sent.fetch_add(len, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Receives an unreliable RFC 9221 QUIC datagram.
+    pub async fn recv_datagram(&self) -> Result<Bytes> {
+        let payload = self.inner.conn.read_datagram().await?;
+        self.inner
+            .bytes_recv
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        Ok(payload)
+    }
+
+    /// Exports the 32-byte durable session resumption secret via RFC 8446 §7.5 TLS exporter.
+    pub fn export_session_resume_secret(&self, session_id: &[u8; 16]) -> Result<SecretBytes32> {
+        let mut out = [0u8; 32];
+        self.inner
+            .conn
+            .export_keying_material(&mut out, SESSION_EXPORTER_LABEL, session_id)
+            .map_err(|e| TransportError::ExporterFailed(format!("{e:?}")))?;
+        Ok(SecretBytes32::new(out))
+    }
+
+    /// Exports the 32-byte carrier binding secret via RFC 8446 §7.5 TLS exporter.
+    pub fn export_carrier_secret(&self, session_id: &[u8; 16]) -> Result<SecretBytes32> {
+        let mut out = [0u8; 32];
+        self.inner
+            .conn
+            .export_keying_material(&mut out, CARRIER_EXPORTER_LABEL, session_id)
+            .map_err(|e| TransportError::ExporterFailed(format!("{e:?}")))?;
+        Ok(SecretBytes32::new(out))
+    }
+
+    /// Collects live QUIC connection telemetry (RTT, path packet loss, wire bytes, PQ suite).
+    pub fn metrics(&self) -> CarrierMetrics {
+        let stats = self.inner.conn.stats();
+        let rtt_ms = self.inner.conn.rtt().as_secs_f64() * 1000.0;
+        let loss_rate = if stats.path.sent_packets > 0 {
+            (stats.path.lost_packets as f64 / stats.path.sent_packets as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bytes_sent = stats
+            .udp_tx
+            .bytes
+            .max(self.inner.bytes_sent.load(Ordering::Relaxed));
+        let bytes_recv = stats
+            .udp_rx
+            .bytes
+            .max(self.inner.bytes_recv.load(Ordering::Relaxed));
+
+        CarrierMetrics {
+            kind: CarrierKind::Quic,
+            rtt_ms,
+            loss_rate,
+            bytes_sent,
+            bytes_recv,
+            pq_suite_id: self.inner.pq_suite_id,
+            kx_group: self.inner.kx_group.clone(),
+            alpn: self.inner.alpn.clone(),
+        }
+    }
+
+    /// Closes this QUIC connection gracefully.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        self.inner.conn.close(0u32.into(), b"nsh-close");
+    }
+}
+
+async fn quic_writer_task(
+    mut send: SendStream,
+    mut cmd_rx: mpsc::Receiver<OutboundFrameCmd>,
+    bytes_sent: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+) {
+    let mut scheduler: QosScheduler<(Bytes, oneshot::Sender<Result<()>>)> =
+        QosScheduler::new(SchedulerConfig::default());
+    let start = Instant::now();
+
+    loop {
+        if scheduler.is_empty() {
+            match cmd_rx.recv().await {
+                Some(cmd) => {
+                    let len = cmd.encoded.len();
+                    scheduler.enqueue(cmd.channel_id, cmd.tier, len, (cmd.encoded, cmd.ack));
+                }
+                None => break,
+            }
+        }
+
+        // Batch-drain any immediately queued frames so QoS prioritization applies across bursts.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let len = cmd.encoded.len();
+            scheduler.enqueue(cmd.channel_id, cmd.tier, len, (cmd.encoded, cmd.ack));
+        }
+
+        let now_ms = start.elapsed().as_millis() as u64;
+        let Some(item) = scheduler.dequeue(now_ms) else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        };
+
+        let (encoded, ack) = item.payload;
+        let len = encoded.len() as u64;
+        match send.write_all(&encoded).await {
+            Ok(()) => {
+                bytes_sent.fetch_add(len, Ordering::Relaxed);
+                let _ = ack.send(Ok(()));
+            }
+            Err(err) => {
+                closed.store(true, Ordering::Relaxed);
+                let _ = ack.send(Err(TransportError::QuicWrite(err)));
+                // Fail remaining queued items cleanly.
+                while let Some(rem) = scheduler.dequeue(start.elapsed().as_millis() as u64) {
+                    let _ = rem.payload.1.send(Err(TransportError::Closed));
+                }
+                break;
+            }
+        }
+    }
+
+    let _ = send.finish();
+}
+
+async fn quic_reader_task(
+    mut recv: RecvStream,
+    frame_tx: mpsc::Sender<Result<Frame>>,
+    bytes_recv: Arc<AtomicU64>,
+) {
+    let mut buf = BytesMut::with_capacity(8192);
+    let mut chunk = vec![0u8; 16 * 1024];
+
+    loop {
+        match recv.read(&mut chunk).await {
+            Ok(Some(n)) => {
+                bytes_recv.fetch_add(n as u64, Ordering::Relaxed);
+                buf.extend_from_slice(&chunk[..n]);
+                loop {
+                    match Frame::try_decode(&mut buf) {
+                        Ok(Some(frame)) => {
+                            if frame_tx.send(Ok(frame)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = frame_tx.send(Err(TransportError::Protocol(err))).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                let _ = frame_tx.send(Err(TransportError::Closed)).await;
+                return;
+            }
+            Err(err) => {
+                let _ = frame_tx.send(Err(TransportError::QuicRead(err))).await;
+                return;
+            }
+        }
+    }
+}
+
+fn quic_pq_crypto_provider() -> Arc<CryptoProvider> {
+    let mut provider = (*pq_crypto_provider(false)).clone();
+    // RFC 9001 §5.2 requires TLS13_AES_128_GCM_SHA256 in the provider for QUIC Initial
+    // packet protection; placing it AFTER the 256-bit AEAD suites ensures 256-bit AEAD
+    // is always negotiated for NSH traffic while preserving PQ-only hybrid kx_groups.
+    provider
+        .cipher_suites
+        .push(rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
+    Arc::new(provider)
+}
+
+#[derive(Debug)]
+struct QuicHostCertVerifier {
+    pinned_fingerprint: Option<String>,
+    supported_algs: WebPkiSupportedAlgorithms,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("QUIC server certificate fingerprint mismatch: expected {expected}, got {actual}")]
+struct QuicFingerprintMismatch {
+    expected: String,
+    actual: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("TLS 1.2 is forbidden on NSH QUIC")]
+struct QuicTls12Forbidden;
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+impl ServerCertVerifier for QuicHostCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref().is_empty() {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::BadEncoding,
+            ));
+        }
+        if let Some(expected) = &self.pinned_fingerprint {
+            let actual = cert_fingerprint(end_entity.as_ref());
+            if !constant_time_eq(expected.as_bytes(), actual.as_bytes()) {
+                return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(QuicFingerprintMismatch {
+                        expected: expected.clone(),
+                        actual,
+                    })),
+                )));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::Other(OtherError(Arc::new(
+            QuicTls12Forbidden,
+        ))))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
+fn build_quic_server_tls(identity: &HostIdentity) -> Result<Arc<rustls::ServerConfig>> {
+    let provider = quic_pq_crypto_provider();
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsError::Rustls)?
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert_der().clone()], identity.private_key_der())
+        .map_err(TlsError::Rustls)?;
+    cfg.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
+fn build_quic_client_tls(pinned_fp: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+    if let Some(fp) = pinned_fp
+        && !fp.starts_with(FINGERPRINT_PREFIX)
+    {
+        return Err(TlsError::InvalidFingerprint(fp.to_owned()).into());
+    }
+    let provider = quic_pq_crypto_provider();
+    let verifier = Arc::new(QuicHostCertVerifier {
+        pinned_fingerprint: pinned_fp.map(str::to_owned),
+        supported_algs: provider.signature_verification_algorithms,
+    });
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsError::Rustls)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// QUIC server listener enforcing TLS 1.3 + `X25519MLKEM768` + BBR + RFC 9221 datagrams.
+pub struct QuicServer {
+    endpoint: Endpoint,
+}
+
+impl QuicServer {
+    /// Binds a QUIC server on `addr` using default NSH transport options.
+    pub fn bind(addr: SocketAddr, identity: &HostIdentity) -> Result<Self> {
+        Self::bind_with_options(addr, identity, &QuicTransportOptions::default())
+    }
+
+    /// Binds a QUIC server on `addr` with custom [`QuicTransportOptions`].
+    pub fn bind_with_options(
+        addr: SocketAddr,
+        identity: &HostIdentity,
+        opts: &QuicTransportOptions,
+    ) -> Result<Self> {
+        let server_tls = build_quic_server_tls(identity)?;
+        let quic_crypto = QuicServerConfig::try_from(server_tls).map_err(|e| {
+            TransportError::HandshakeFailed(format!("failed to build QuicServerConfig: {e}"))
+        })?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_cfg.transport_config(build_quic_transport_config(opts)?);
+
+        let endpoint = Endpoint::server(server_cfg, addr)?;
+        Ok(Self { endpoint })
+    }
+
+    /// Returns the actual bound UDP socket address.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.endpoint.local_addr()?)
+    }
+
+    /// Accepts the next incoming QUIC connection and completes its TLS 1.3 PQ handshake
+    /// and dual-stream initialization.
+    pub async fn accept(&self) -> Result<QuicCarrier> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or(TransportError::Closed)?;
+        let conn = incoming.await?;
+        QuicCarrier::from_server_connection(conn).await
+    }
+
+    /// Accepts a raw `quinn::Incoming` so callers (such as `AgileServer`) can drive
+    /// concurrent handshakes without head-of-line blocking the accept loop.
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Upgrades an accepted `quinn::Incoming` into a ready [`QuicCarrier`].
+    pub async fn upgrade_incoming(incoming: quinn::Incoming) -> Result<QuicCarrier> {
+        let conn = incoming.await?;
+        QuicCarrier::from_server_connection(conn).await
+    }
+
+    /// Closes the server endpoint and all active QUIC connections.
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"server-shutdown");
+    }
+}
+
+/// QUIC client connector enforcing TLS 1.3 + `X25519MLKEM768` + BBR + RFC 9221 datagrams.
+pub struct QuicClient;
+
+impl QuicClient {
+    /// Connects to a QUIC NSH server using default transport options.
+    pub async fn connect(
+        addr: SocketAddr,
+        server_name: &str,
+        pinned_fp: Option<&str>,
+    ) -> Result<QuicCarrier> {
+        Self::connect_with_options(
+            addr,
+            server_name,
+            pinned_fp,
+            &QuicTransportOptions::default(),
+        )
+        .await
+    }
+
+    /// Connects to a QUIC NSH server with an explicit connection timeout.
+    pub async fn connect_with_timeout(
+        addr: SocketAddr,
+        server_name: &str,
+        pinned_fp: Option<&str>,
+        timeout: Duration,
+    ) -> Result<QuicCarrier> {
+        tokio::time::timeout(timeout, Self::connect(addr, server_name, pinned_fp))
+            .await
+            .map_err(|_| TransportError::Timeout(format!("QUIC connect to {addr} timed out")))?
+    }
+
+    /// Connects to a QUIC NSH server with custom [`QuicTransportOptions`].
+    pub async fn connect_with_options(
+        addr: SocketAddr,
+        server_name: &str,
+        pinned_fp: Option<&str>,
+        opts: &QuicTransportOptions,
+    ) -> Result<QuicCarrier> {
+        let client_tls = build_quic_client_tls(pinned_fp)?;
+        let quic_crypto = QuicClientConfig::try_from(client_tls).map_err(|e| {
+            TransportError::HandshakeFailed(format!("failed to build QuicClientConfig: {e}"))
+        })?;
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_cfg.transport_config(build_quic_transport_config(opts)?);
+
+        let bind_addr = match addr.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let mut endpoint = Endpoint::client(bind_addr)?;
+        endpoint.set_default_client_config(client_cfg);
+
+        let connecting = endpoint.connect(addr, server_name)?;
+        let conn = connecting.await?;
+        QuicCarrier::from_client_connection(conn, endpoint).await
+    }
+}

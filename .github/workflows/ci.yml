@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Clippy, Unit Tests & 11-Target Adversarial Judge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit & E2E Tests
+        run: cargo test --workspace --lib --bins
+
+      - name: Release Build
+        run: cargo build --release --workspace
+
+      - name: Independent Adversarial Judge (11 Hard Targets)
+        run: cargo test --release -p nsh-cli --test adversarial_judge -- --nocapture --test-threads=1
