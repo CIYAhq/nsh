@@ -7,18 +7,26 @@ use crate::observer::PassiveVtObserver;
 use crate::state::{KernelPtyFlags, PtyStateSnapshot};
 use crate::PtyError;
 use bytes::Bytes;
-use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl, open as nix_open};
 use nix::pty::{Winsize, openpty};
 use nix::sys::signal::{Signal, killpg};
+use nix::sys::stat::Mode;
 use nix::sys::termios::{FlushArg, InputFlags, LocalFlags, SpecialCharacterIndices, tcflush, tcgetattr};
-use nix::unistd::{Pid, read as nix_read, tcgetpgrp, write as nix_write};
+use nix::unistd::{Pid, read as nix_read, tcgetpgrp, ttyname, write as nix_write};
 use std::ffi::OsStr;
 use std::io;
 use std::ops::{BitOr, BitOrAssign};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::unix::AsyncFd;
+
+/// Serializes `openpty` + `FD_CLOEXEC` + `Command::spawn` across threads so concurrent PTY
+/// creation never leaks non-CLOEXEC slave descriptors into sibling child processes or races
+/// `openpty()` against `fork()` on macOS/BSD.
+static PTY_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Linux/POSIX `TIOCPKT` packet-mode header byte values (`<asm-generic/ioctls.h>`).
 const TIOCPKT_DATA_BYTE: u8 = 0x00;
@@ -177,6 +185,7 @@ impl PtyAsyncWriter {
 /// and the spawned session-leader child process.
 pub struct ServerPty {
     master: Arc<AsyncFd<OwnedFd>>,
+    slave_path: Option<PathBuf>,
     child: Mutex<Child>,
     shell_pgid: Pid,
 }
@@ -206,42 +215,59 @@ impl ServerPty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let pty = openpty(Some(&ws), None).map_err(PtyError::Nix)?;
+        let (pty_master, slave_path, child, shell_pgid) = {
+            let _spawn_guard = PTY_SPAWN_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Ensure master_fd is FD_CLOEXEC and O_NONBLOCK.
-        fcntl(pty.master.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
-            .map_err(PtyError::Nix)?;
-        let cur_flags = fcntl(pty.master.as_fd(), FcntlArg::F_GETFL).map_err(PtyError::Nix)?;
-        let new_flags = OFlag::from_bits_truncate(cur_flags) | OFlag::O_NONBLOCK;
-        fcntl(pty.master.as_fd(), FcntlArg::F_SETFL(new_flags)).map_err(PtyError::Nix)?;
+            let pty = openpty(Some(&ws), None).map_err(PtyError::Nix)?;
 
-        // Enable TIOCPKT on master_fd (explicitly WITHOUT EXTPROC so kernel n_tty stays intact).
-        ffi::ioctl_tiocpkt(pty.master.as_fd(), true).map_err(PtyError::Io)?;
+            // Ensure BOTH master_fd and slave_fd are FD_CLOEXEC immediately so sibling threads
+            // spawning processes never inherit open PTY descriptors. (In `pre_exec`, `dup2`
+            // clears FD_CLOEXEC on fds 0..=2 automatically.)
+            fcntl(pty.master.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+                .map_err(PtyError::Nix)?;
+            fcntl(pty.slave.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+                .map_err(PtyError::Nix)?;
+            let cur_flags =
+                fcntl(pty.master.as_fd(), FcntlArg::F_GETFL).map_err(PtyError::Nix)?;
+            let new_flags = OFlag::from_bits_truncate(cur_flags) | OFlag::O_NONBLOCK;
+            fcntl(pty.master.as_fd(), FcntlArg::F_SETFL(new_flags)).map_err(PtyError::Nix)?;
 
-        // Apply initial winsize explicitly on master_fd as well.
-        let libc_ws = libc::winsize {
-            ws_row: rows.max(1),
-            ws_col: cols.max(1),
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            // Record the slave TTY path before closing parent's slave FD (used as fallback on
+            // macOS/BSD where `tcgetattr`/`tcgetpgrp` on `master_fd` may return `ENOTTY`).
+            let slave_path = ttyname(pty.slave.as_fd()).ok();
+
+            // Enable TIOCPKT on master_fd (explicitly WITHOUT EXTPROC so kernel n_tty stays intact).
+            ffi::ioctl_tiocpkt(pty.master.as_fd(), true).map_err(PtyError::Io)?;
+
+            // Apply initial winsize explicitly on master_fd as well.
+            let libc_ws = libc::winsize {
+                ws_row: rows.max(1),
+                ws_col: cols.max(1),
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            ffi::ioctl_tiocswinsz(pty.master.as_fd(), &libc_ws).map_err(PtyError::Io)?;
+
+            let mut command = Command::new(cmd);
+            command.args(args);
+            command.envs(env);
+
+            let slave_raw = pty.slave.as_raw_fd();
+            let master_raw = pty.master.as_raw_fd();
+            ffi::configure_child_pty_pre_exec(&mut command, slave_raw, master_raw);
+
+            let child = command.spawn().map_err(PtyError::Io)?;
+            let shell_pgid = Pid::from_raw(child.id() as i32);
+
+            // Close parent's copy of slave_fd immediately so master observes EOF/EIO when child exits.
+            drop(pty.slave);
+
+            (pty.master, slave_path, child, shell_pgid)
         };
-        ffi::ioctl_tiocswinsz(pty.master.as_fd(), &libc_ws).map_err(PtyError::Io)?;
 
-        let mut command = Command::new(cmd);
-        command.args(args);
-        command.envs(env);
-
-        let slave_raw = pty.slave.as_raw_fd();
-        let master_raw = pty.master.as_raw_fd();
-        ffi::configure_child_pty_pre_exec(&mut command, slave_raw, master_raw);
-
-        let child = command.spawn().map_err(PtyError::Io)?;
-        let shell_pgid = Pid::from_raw(child.id() as i32);
-
-        // Close parent's copy of slave_fd immediately so master observes EOF/EIO when child exits.
-        drop(pty.slave);
-
-        let async_master = ffi::register_async_owned_fd(pty.master).map_err(PtyError::Io)?;
+        let async_master = ffi::register_async_owned_fd(pty_master).map_err(PtyError::Io)?;
         tracing::debug!(
             pid = child.id(),
             rows,
@@ -251,6 +277,7 @@ impl ServerPty {
 
         Ok(Self {
             master: Arc::new(async_master),
+            slave_path,
             child: Mutex::new(child),
             shell_pgid,
         })
@@ -298,9 +325,35 @@ impl ServerPty {
         writer.write_all(data).await
     }
 
-    /// Inline kernel state probe (`tcgetattr(master_fd)` + `tcgetpgrp(master_fd)`).
+    /// Transiently open the PTY slave device with `O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC`
+    /// for platforms (macOS/BSD) where `tcgetattr`/`tcgetpgrp` on `master_fd` returns `ENOTTY`.
+    /// The returned `OwnedFd` MUST be dropped immediately after probing so master EOF works.
+    fn open_slave_transient(&self) -> Option<OwnedFd> {
+        let path = self.slave_path.as_ref()?;
+        nix_open(
+            path,
+            OFlag::O_RDONLY | OFlag::O_NOCTTY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
+    }
+
+    /// Inline kernel state probe (`tcgetattr` + `tcgetpgrp`), falling back transiently to the
+    /// slave TTY device path on macOS/BSD when `master_fd` returns `ENOTTY`.
     pub fn probe_kernel_state(&self) -> Result<KernelState, PtyError> {
-        let termios = tcgetattr(self.master.as_fd()).map_err(PtyError::Nix)?;
+        let mut transient_slave: Option<OwnedFd> = None;
+        let termios = match tcgetattr(self.master.as_fd()) {
+            Ok(t) => t,
+            Err(nix::errno::Errno::ENOTTY | nix::errno::Errno::EINVAL) => {
+                let slave = self
+                    .open_slave_transient()
+                    .ok_or(PtyError::Nix(nix::errno::Errno::ENOTTY))?;
+                let t = tcgetattr(slave.as_fd()).map_err(PtyError::Nix)?;
+                transient_slave = Some(slave);
+                t
+            }
+            Err(e) => return Err(PtyError::Nix(e)),
+        };
         let lflags = termios.local_flags;
         let iflags = termios.input_flags;
 
@@ -317,9 +370,23 @@ impl ServerPty {
         let fg_pgid = match tcgetpgrp(self.master.as_fd()) {
             Ok(p) if p.as_raw() > 0 => Some(p),
             Ok(_) => None,
-            Err(nix::errno::Errno::ENOTTY | nix::errno::Errno::EIO) => None,
+            Err(
+                nix::errno::Errno::ENOTTY
+                | nix::errno::Errno::EPERM
+                | nix::errno::Errno::EINVAL,
+            ) => {
+                if transient_slave.is_none() {
+                    transient_slave = self.open_slave_transient();
+                }
+                match transient_slave.as_ref().map(|s| tcgetpgrp(s.as_fd())) {
+                    Some(Ok(p)) if p.as_raw() > 0 => Some(p),
+                    _ => None,
+                }
+            }
+            Err(nix::errno::Errno::EIO) => None,
             Err(e) => return Err(PtyError::Nix(e)),
         };
+        drop(transient_slave);
 
         let fg_is_shell = fg_pgid.map(|p| p == self.shell_pgid).unwrap_or(false);
 
@@ -339,11 +406,15 @@ impl ServerPty {
     }
 
     /// Deliver an out-of-band POSIX signal directly to the foreground process group
-    /// (`killpg(fg_pgid, sig)`) and optionally flush queued PTY output (`tcflush(master_fd, TCOFLUSH)`).
+    /// (`killpg(fg_pgid, sig)`) and optionally flush queued PTY output (`tcflush(TCOFLUSH)`).
     pub fn send_oob_signal(&self, sig: Signal, flush_output: bool) -> Result<(), PtyError> {
         let target_pgid = match tcgetpgrp(self.master.as_fd()) {
             Ok(p) if p.as_raw() > 0 => p,
-            _ => self.shell_pgid,
+            _ => self
+                .open_slave_transient()
+                .and_then(|s| tcgetpgrp(s.as_fd()).ok())
+                .filter(|p| p.as_raw() > 0)
+                .unwrap_or(self.shell_pgid),
         };
 
         // Deliver signal to foreground process group; fall back to shell_pgid if fg group already exited.
@@ -356,11 +427,16 @@ impl ServerPty {
         }
 
         if flush_output {
-            // Flush output buffer immediately as required; ignore EIO if slave already exited.
-            if let Err(e) = tcflush(self.master.as_fd(), FlushArg::TCOFLUSH)
-                && e != nix::errno::Errno::EIO
-            {
-                return Err(PtyError::Nix(e));
+            // Flush output buffer immediately as required; fall back to slave on macOS ENOTTY
+            // and ignore EIO if slave already exited.
+            match tcflush(self.master.as_fd(), FlushArg::TCOFLUSH) {
+                Ok(()) | Err(nix::errno::Errno::EIO) => {}
+                Err(nix::errno::Errno::ENOTTY) => {
+                    if let Some(slave) = self.open_slave_transient() {
+                        let _ = tcflush(slave.as_fd(), FlushArg::TCOFLUSH);
+                    }
+                }
+                Err(e) => return Err(PtyError::Nix(e)),
             }
         }
 
@@ -452,15 +528,32 @@ async fn read_tiocpkt_event(master: &AsyncFd<OwnedFd>) -> Result<PtyReadEvent, P
 
 async fn write_master_once(master: &AsyncFd<OwnedFd>, data: &[u8]) -> Result<usize, PtyError> {
     loop {
-        let mut guard = master.writable().await.map_err(PtyError::Io)?;
-        match guard.try_io(|inner| match nix_write(inner.get_ref(), data) {
-            Ok(n) => Ok(n),
-            Err(nix::errno::Errno::EAGAIN) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            Err(e) => Err(io::Error::from_raw_os_error(e as i32)),
-        }) {
-            Ok(Ok(n)) => return Ok(n),
+        // Attempt the non-blocking write directly first so we avoid unnecessary EVFILT_WRITE
+        // waits on macOS/kqueue `/dev/ptmx` devices.
+        match nix_write(master.get_ref(), data) {
+            Ok(n) => return Ok(n),
+            Err(nix::errno::Errno::EAGAIN) => {}
+            Err(e) => return Err(PtyError::Io(io::Error::from_raw_os_error(e as i32))),
+        }
+
+        // Race kqueue/epoll writability against a short backoff timer so macOS XNU's
+        // edge-triggered `EVFILT_WRITE` on `/dev/ptmx` can never stall indefinitely.
+        match tokio::time::timeout(Duration::from_millis(20), master.writable()).await {
+            Ok(Ok(mut guard)) => {
+                match guard.try_io(|inner| match nix_write(inner.get_ref(), data) {
+                    Ok(n) => Ok(n),
+                    Err(nix::errno::Errno::EAGAIN) => {
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    }
+                    Err(e) => Err(io::Error::from_raw_os_error(e as i32)),
+                }) {
+                    Ok(Ok(n)) => return Ok(n),
+                    Ok(Err(e)) => return Err(PtyError::Io(e)),
+                    Err(_would_block) => continue,
+                }
+            }
             Ok(Err(e)) => return Err(PtyError::Io(e)),
-            Err(_would_block) => continue,
+            Err(_elapsed) => continue,
         }
     }
 }
@@ -601,10 +694,12 @@ mod tests {
 
     #[tokio::test]
     async fn real_pty_detects_stty_minus_echo_and_never_enables_extproc() {
+        // Use a non-interactive read/eval loop so macOS `/bin/sh` (bash 3.2) does not launch
+        // GNU readline (which switches the PTY into raw `!ICANON !ECHO` mode at the prompt).
         let pty = ServerPty::spawn(
             "/bin/sh",
-            &[] as &[&str],
-            [("TERM", "xterm-256color"), ("PS1", "NSH$ ")],
+            ["-c", "while IFS= read -r line; do eval \"$line\"; done"],
+            [("TERM", "xterm-256color")],
             24,
             80,
         )
@@ -621,7 +716,15 @@ mod tests {
         assert!(initial.flags.contains(KernelPtyFlags::ICANON));
         assert!(initial.flags.contains(KernelPtyFlags::ECHO));
         assert!(initial.flags.contains(KernelPtyFlags::ISIG));
-        assert!(initial.fg_is_shell);
+        // On Linux, `tcgetpgrp(master_fd)` returns the child session's foreground pgrp;
+        // on macOS XNU, `TIOCGPGRP` from a different session may return `ENOTTY` (`fg_pgid == None`).
+        if let Some(fg) = initial.fg_pgid {
+            assert_eq!(fg, initial.shell_pgid);
+            assert!(initial.fg_is_shell);
+        } else {
+            #[cfg(target_os = "linux")]
+            panic!("Linux must report fg_pgid on PTY master");
+        }
 
         // Simulate a password prompt disabling echo via `stty -echo`.
         pty.write_all(b"stty -echo && printf 'PW_%s\\n' 'MODE'\n")
@@ -715,7 +818,7 @@ mod tests {
     async fn tiocpkt_surfaces_stop_and_start_status_events() {
         let pty = ServerPty::spawn(
             "/bin/sh",
-            &[] as &[&str],
+            ["-c", "while IFS= read -r line; do eval \"$line\"; done"],
             [("TERM", "xterm-256color")],
             24,
             80,

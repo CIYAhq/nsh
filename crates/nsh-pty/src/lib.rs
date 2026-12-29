@@ -95,10 +95,12 @@ mod integration_tests {
 
     #[tokio::test]
     async fn end_to_end_real_pty_stty_noecho_leaks_zero_password_bytes() {
+        // Use a non-interactive read/eval loop so macOS `/bin/sh` (bash 3.2) does not launch
+        // GNU readline (which puts the PTY in raw `!ICANON !ECHO` mode at the prompt).
         let pty = ServerPty::spawn(
             "/bin/sh",
-            &[] as &[&str],
-            [("TERM", "xterm-256color"), ("PS1", "NSH> ")],
+            ["-c", "while IFS= read -r line; do eval \"$line\"; done"],
+            [("TERM", "xterm-256color")],
             24,
             80,
         )

@@ -25,6 +25,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Unit & E2E Tests
+        timeout-minutes: 5
         run: cargo test --workspace --lib --bins
 
       - name: Release Build
@@ -49,6 +50,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Unit & E2E Tests
+        timeout-minutes: 5
         run: cargo test --workspace --lib --bins
 
       - name: Release Build
